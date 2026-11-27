@@ -30,7 +30,7 @@ test("the extension registers explicit delegation interfaces and lifecycle hooks
   assert.equal(antigravity(pi), undefined);
   assert.deepEqual(
     tools.map((tool) => tool.name),
-    ["antigravity"],
+    ["agy"],
   );
   assert.equal(tools[0].executionMode, "sequential");
   assert.ok(tools[0].promptSnippet);
@@ -40,13 +40,12 @@ test("the extension registers explicit delegation interfaces and lifecycle hooks
 
   assert.deepEqual(
     messageRenderers.map(({ type }) => type),
-    ["antigravity-delegation"],
+    ["agy-delegation"],
   );
   assert.deepEqual(
     commands.map(({ name }) => name),
     ["agy"],
   );
-  assert.equal(typeof commands[0].options.getArgumentCompletions, "function");
   assert.deepEqual(
     events.map(({ event }) => event),
     ["session_start", "session_tree", "session_shutdown"],

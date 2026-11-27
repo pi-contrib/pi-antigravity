@@ -1,13 +1,16 @@
 {
-  "name": "@pi-contrib/pi-antigravity",
+  "name": "@pi-contrib/pi-agy",
   "version": "0.1.0",
   "private": true,
   "description": "Pi extension for explicit co-agent delegation to the official Antigravity CLI (agy) over ACP",
   "license": "MIT",
   "type": "module",
-  "repository": "https://github.com/pi-contrib/pi-antigravity.git",
+  "repository": "https://github.com/pi-contrib/pi-agy.git",
   "keywords": [
-    "pi-package"
+    "pi-package",
+    "antigravity",
+    "agy",
+    "acp"
   ],
   "engines": {
     "node": ">=22"

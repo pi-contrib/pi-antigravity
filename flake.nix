@@ -1,5 +1,5 @@
 {
-  description = "pi-antigravity — Pi extension for co-agent delegation to the Antigravity CLI (agy)";
+  description = "pi-agy — Pi extension for co-agent delegation to the Antigravity CLI (agy)";
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixpkgs-unstable";
     flake-utils.url = "github:numtide/flake-utils";

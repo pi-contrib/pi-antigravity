@@ -2,10 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { AgyAcpError, AgyAcpSession } from "../src/acp-client.ts";
-import {
-  CUSTOM_MESSAGE_TYPE,
-  createAntigravityExtension,
-} from "../src/index.ts";
+import { CUSTOM_MESSAGE_TYPE, createAgyExtension } from "../src/index.ts";
 
 const mockAcpPath = fileURLToPath(new URL("./mock-acp.mjs", import.meta.url));
 const mockSessionOptions = {
@@ -43,7 +40,7 @@ function setup(mode = "tui", options = mockSessionOptions) {
   let messageRenderer;
   const lifecycle = new Map();
 
-  createAntigravityExtension(options)({
+  createAgyExtension(options)({
     on(event, handler) {
       lifecycle.set(event, handler);
       return () => {};
@@ -218,7 +215,7 @@ test("antigravity tool renders call header, partial progress, and collapsed 15-l
     )
     .render(100)
     .join("\n");
-  assert.match(callText, /antigravity gemini-4-neon-high \[read-only\]/);
+  assert.match(callText, /agy gemini-4-neon-high \[read-only\]/);
   assert.match(callText, /Review project/);
 
   const partialText = tool

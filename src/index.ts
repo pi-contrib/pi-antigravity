@@ -15,7 +15,6 @@ import {
   truncateToVisualLines,
 } from "@earendil-works/pi-coding-agent";
 import {
-  type AutocompleteItem,
   Box,
   type Component,
   Container,
@@ -39,7 +38,7 @@ import {
   type PermissionRequest,
 } from "./acp-client.ts";
 
-export const CUSTOM_MESSAGE_TYPE = "antigravity-delegation";
+export const CUSTOM_MESSAGE_TYPE = "agy-delegation";
 const TOOL_PREVIEW_LINES = 15;
 const LIVE_PREVIEW_LINES = 6;
 const LIVE_ACTIVITY_LINES = 4;
@@ -102,14 +101,6 @@ type ToolTimerState = {
   interval?: NodeJS.Timeout;
 };
 
-export type ParsedAgyArgs = {
-  task: string;
-  model?: string;
-  readOnly: boolean;
-  newSession: boolean;
-  error?: string;
-};
-
 export function formatDuration(ms: number): string {
   const seconds = ms / 1000;
   if (seconds < 60) return `${seconds.toFixed(1)}s`;
@@ -125,75 +116,6 @@ function formatCompactLine(text: string, maxLength = 100): string {
   return oneLine.length > maxLength
     ? `${oneLine.slice(0, Math.max(0, maxLength - 3))}...`
     : oneLine;
-}
-
-/** Parse leading `/agy` flags while preserving natural-language task text verbatim. */
-export function parseAgyCommandArgs(rawArgs: string): ParsedAgyArgs {
-  let rest = rawArgs.trim();
-  let model: string | undefined;
-  let readOnly = false;
-  let newSession = false;
-
-  while (rest.length > 0) {
-    if (rest === "--") {
-      rest = "";
-      break;
-    }
-    if (rest.startsWith("-- ")) {
-      rest = rest.slice(3).trimStart();
-      break;
-    }
-    const match = rest.match(/^(--[a-z-]+(?:=\S+)?)(?:\s+([\s\S]*))?$/);
-    if (!match) break;
-
-    const token = match[1];
-    const after = (match[2] ?? "").trimStart();
-
-    if (token === "--new") {
-      newSession = true;
-      rest = after;
-      continue;
-    }
-    if (token === "--read-only") {
-      readOnly = true;
-      rest = after;
-      continue;
-    }
-    if (token === "--model") {
-      const valueMatch = after.match(/^(\S+)(?:\s+([\s\S]*))?$/);
-      if (!valueMatch || valueMatch[1].startsWith("--")) {
-        return {
-          task: "",
-          model,
-          readOnly,
-          newSession,
-          error: "Missing model ID after --model.",
-        };
-      }
-      model = valueMatch[1];
-      rest = (valueMatch[2] ?? "").trimStart();
-      continue;
-    }
-    if (token.startsWith("--model=")) {
-      const value = token.slice("--model=".length).trim();
-      if (!value) {
-        return {
-          task: "",
-          model,
-          readOnly,
-          newSession,
-          error: "Missing model ID after --model=.",
-        };
-      }
-      model = value;
-      rest = after;
-      continue;
-    }
-    // Unknown --token: stop flag parsing and treat as part of the task.
-    break;
-  }
-
-  return { task: rest, model, readOnly, newSession };
 }
 
 /** Build a safe, size-bounded string for Pi's LLM context. */
@@ -589,14 +511,14 @@ function getToolTimerText(
   return `${isPartial ? "Elapsed" : "Took"} ${formatDuration(end - state.startedAt)}`;
 }
 
-export function createAntigravityExtension(
-  sessionOptions: AgyAcpSessionOptions = {},
-) {
-  return function antigravity(pi: ExtensionAPI): void {
+export function createAgyExtension(sessionOptions: AgyAcpSessionOptions = {}) {
+  return function agy(pi: ExtensionAPI): void {
     const manager = new AgySessionManager(sessionOptions);
+    let readOnlyMode = false;
 
     pi.on("session_start", async (event) => {
       if (event.reason !== "startup") {
+        readOnlyMode = false;
         await manager.reset();
       }
     });
@@ -608,6 +530,7 @@ export function createAntigravityExtension(
     });
 
     pi.on("session_shutdown", async () => {
+      readOnlyMode = false;
       await manager.reset();
     });
 
@@ -626,19 +549,19 @@ export function createAntigravityExtension(
       },
     );
 
-    const antigravityTool = defineTool<
+    const agyTool = defineTool<
       typeof antigravityParameters,
       AgyToolDetails,
       ToolTimerState
     >({
-      name: "antigravity",
-      label: "Antigravity",
+      name: "agy",
+      label: "Antigravity (agy)",
       description:
         "Delegate a task to the signed-in Antigravity CLI agent (agy) over ACP. Antigravity owns its internal session and tools, and Pi shows its permission requests.",
       promptSnippet:
         "Delegate a task to the Antigravity CLI agent (agy) when explicitly requested by the user",
       promptGuidelines: [
-        "Only call antigravity when the user explicitly asks to consult, ask, or delegate to Antigravity or agy; do not invoke it proactively during normal coding turns.",
+        "Only call agy when the user explicitly asks to consult, ask, or delegate to Antigravity or agy; do not invoke it proactively during normal coding turns.",
       ],
       executionMode: "sequential",
       parameters: antigravityParameters,
@@ -647,7 +570,7 @@ export function createAntigravityExtension(
           context.state.startedAt = Date.now();
           context.state.endedAt = undefined;
         }
-        const parts = [theme.fg("toolTitle", theme.bold("antigravity"))];
+        const parts = [theme.fg("toolTitle", theme.bold("agy"))];
         if (args.model) {
           parts.push(theme.fg("text", args.model));
         }
@@ -806,7 +729,7 @@ export function createAntigravityExtension(
       },
       async execute(_toolCallId, params, signal, onUpdate, ctx) {
         const effectiveSignal = signal ?? ctx.signal;
-        const readOnly = params.readOnly ?? false;
+        const readOnly = params.readOnly ?? readOnlyMode;
         try {
           if (params.newSession) {
             await manager.reset();
@@ -880,16 +803,13 @@ export function createAntigravityExtension(
       },
     });
 
-    pi.registerTool(antigravityTool);
+    pi.registerTool(agyTool);
 
     const runSlashDelegation = async (
       task: string,
-      opts: { model?: string; readOnly: boolean; newSession: boolean },
+      readOnly: boolean,
       ctx: ExtensionCommandContext,
     ): Promise<void> => {
-      if (opts.newSession) {
-        await manager.reset();
-      }
       const session = await manager.getOrCreate(ctx.cwd);
 
       let result: DelegationResult;
@@ -903,20 +823,19 @@ export function createAntigravityExtension(
             theme,
             keybindings,
             task,
-            opts.readOnly,
+            readOnly,
             session.getModelName(),
             () => abortController.abort(),
           );
           session
             .runTurn(task, {
-              model: opts.model,
               signal: abortController.signal,
               onPermission: (request) =>
                 handlePermissionPrompt(
                   request,
                   ctx,
                   abortController.signal,
-                  opts.readOnly,
+                  readOnly,
                 ),
               onActivity: (activity) => panel.update(activity),
             })
@@ -935,10 +854,9 @@ export function createAntigravityExtension(
         result = outcome.result;
       } else {
         result = await session.runTurn(task, {
-          model: opts.model,
           signal: ctx.signal,
           onPermission: (request) =>
-            handlePermissionPrompt(request, ctx, ctx.signal, opts.readOnly),
+            handlePermissionPrompt(request, ctx, ctx.signal, readOnly),
         });
       }
 
@@ -948,7 +866,7 @@ export function createAntigravityExtension(
         const headerParts = [
           `${header.icon} Antigravity`,
           result.model,
-          opts.readOnly ? "[read-only]" : undefined,
+          readOnly ? "[read-only]" : undefined,
           formatDuration(result.durationMs),
           result.stopReason !== "end_turn"
             ? formatStopReason(result.stopReason)
@@ -966,7 +884,7 @@ export function createAntigravityExtension(
       pi.sendMessage<AgyDelegationDetails>(
         {
           customType: CUSTOM_MESSAGE_TYPE,
-          content: buildContextContent(task, result, opts.readOnly),
+          content: buildContextContent(task, result, readOnly),
           display: true,
           details: {
             delegated: true,
@@ -976,7 +894,7 @@ export function createAntigravityExtension(
             activities: result.activities,
             responseText,
             durationMs: result.durationMs,
-            readOnly: opts.readOnly,
+            readOnly,
           },
         },
         { triggerTurn: false },
@@ -1027,11 +945,15 @@ export function createAntigravityExtension(
         "Antigravity",
         active?.getModelName(),
         active ? "active session" : "idle",
+        readOnlyMode ? "read-only" : undefined,
       ].filter(Boolean);
+      const toggleLabel = readOnlyMode
+        ? "Permissions: Read-only (switch to Ask)"
+        : "Permissions: Ask (switch to Read-only)";
       const options = [
         "Delegate task...",
-        "Delegate read-only task...",
         "Switch model...",
+        toggleLabel,
         ...(active ? ["Reset session"] : []),
       ];
       const choice = await ctx.ui.select(statusParts.join(" · "), options);
@@ -1046,124 +968,40 @@ export function createAntigravityExtension(
         await showModelPicker(ctx);
         return;
       }
-      const readOnly = choice === "Delegate read-only task...";
-      const promptTitle = readOnly
+      if (choice === toggleLabel) {
+        readOnlyMode = !readOnlyMode;
+        ctx.ui.notify(
+          readOnlyMode
+            ? "Antigravity permissions set to Read-only (auto-deny)."
+            : "Antigravity permissions set to Ask.",
+          "info",
+        );
+        return;
+      }
+
+      const promptTitle = readOnlyMode
         ? "Delegate read-only task to Antigravity:"
         : "Delegate task to Antigravity:";
       const drafted = await ctx.ui.editor(promptTitle);
       const task = drafted?.trim();
       if (!task) return;
-      await runSlashDelegation(task, { readOnly, newSession: false }, ctx);
+      await runSlashDelegation(task, readOnlyMode, ctx);
     };
 
     pi.registerCommand("agy", {
       description: "Delegate a task to the Antigravity CLI agent (agy)",
-      getArgumentCompletions: (prefix): AutocompleteItem[] | null => {
-        const modelMatch = prefix.match(/^(.*--model(?:\s+|=))(\S*)$/);
-        if (modelMatch) {
-          const [, before, partialModel] = modelMatch;
-          const models = manager.getActiveSession()?.getAvailableModels() ?? [];
-          const items = models
-            .filter(
-              (m) =>
-                m.id.toLowerCase().includes(partialModel.toLowerCase()) ||
-                m.name.toLowerCase().includes(partialModel.toLowerCase()),
-            )
-            .map((m) => ({
-              value: `${before}${m.id} `,
-              label: m.id,
-              description: m.name !== m.id ? m.name : undefined,
-            }));
-          return items.length > 0 ? items : null;
-        }
-
-        const flagMatch = prefix.match(
-          /^((?:--[a-z-]+(?:\s+\S+)?\s+)*)(-\S*)$/,
-        );
-        if (flagMatch || prefix.trim() === "") {
-          const before = flagMatch?.[1] ?? "";
-          const partial = flagMatch?.[2] ?? "";
-          const flags: Array<{
-            flag: string;
-            value: string;
-            description: string;
-          }> = [
-            {
-              flag: "--new",
-              value: `${before}--new `,
-              description: "Start a fresh Antigravity session",
-            },
-            {
-              flag: "--read-only",
-              value: `${before}--read-only `,
-              description: "Auto-deny edit and command permission prompts",
-            },
-            {
-              flag: "--model",
-              value: `${before}--model `,
-              description: "Select ACP model ID",
-            },
-          ];
-          const matched = flags
-            .filter((item) => item.flag.startsWith(partial))
-            .map((item) => ({
-              value: item.value,
-              label: item.flag,
-              description: item.description,
-            }));
-          return matched.length > 0 ? matched : null;
-        }
-        return null;
-      },
       handler: async (args, ctx) => {
-        const parsed = parseAgyCommandArgs(args);
-        if (parsed.error) {
-          ctx.ui.notify(parsed.error, "warning");
-          return;
-        }
-
+        const task = args.trim();
         try {
-          if (!parsed.task && !parsed.newSession && !parsed.model) {
+          if (!task) {
             if (ctx.mode === "tui" && ctx.hasUI) {
               await showCommandMenu(ctx);
             } else {
-              ctx.ui.notify(
-                "Usage: /agy [--new] [--read-only] [--model <id>] <task>",
-                "warning",
-              );
+              ctx.ui.notify("Usage: /agy <task>", "warning");
             }
             return;
           }
-
-          if (!parsed.task && parsed.newSession && !parsed.model) {
-            await manager.reset();
-            ctx.ui.notify("Antigravity session reset.", "info");
-            return;
-          }
-
-          if (!parsed.task && parsed.model) {
-            if (parsed.newSession) await manager.reset();
-            const session = await manager.getOrCreate(ctx.cwd);
-            const resolvedName = await session.setModel(
-              parsed.model,
-              ctx.signal,
-            );
-            ctx.ui.notify(
-              `Antigravity model set to ${resolvedName ?? parsed.model}.`,
-              "info",
-            );
-            return;
-          }
-
-          await runSlashDelegation(
-            parsed.task,
-            {
-              model: parsed.model,
-              readOnly: parsed.readOnly,
-              newSession: parsed.newSession,
-            },
-            ctx,
-          );
+          await runSlashDelegation(task, readOnlyMode, ctx);
         } catch (error) {
           if (error instanceof AgyAcpError && error.cancelled) {
             ctx.ui.notify("Antigravity delegation cancelled.", "info");
@@ -1180,4 +1018,4 @@ export function createAntigravityExtension(
   };
 }
 
-export default createAntigravityExtension();
+export default createAgyExtension();

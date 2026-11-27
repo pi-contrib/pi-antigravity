@@ -10,8 +10,7 @@ import {
   buildContextContent,
   buildPermissionChoices,
   CUSTOM_MESSAGE_TYPE,
-  createAntigravityExtension,
-  parseAgyCommandArgs,
+  createAgyExtension,
   truncateForLlm,
 } from "../src/index.ts";
 
@@ -23,42 +22,6 @@ const mockSessionOptions = {
   turnTimeoutMs: 5_000,
   cancelGraceMs: 1_000,
 };
-
-test("parseAgyCommandArgs parses leading flags without mangling task text", () => {
-  assert.deepEqual(parseAgyCommandArgs("Review --strict flag handling"), {
-    task: "Review --strict flag handling",
-    model: undefined,
-    readOnly: false,
-    newSession: false,
-  });
-
-  assert.deepEqual(
-    parseAgyCommandArgs(
-      "--new --read-only --model gemini-4-neon-high Check auth.ts",
-    ),
-    {
-      task: "Check auth.ts",
-      model: "gemini-4-neon-high",
-      readOnly: true,
-      newSession: true,
-    },
-  );
-
-  assert.deepEqual(
-    parseAgyCommandArgs("--model=gemini-4-neon-high -- --new literal"),
-    {
-      task: "--new literal",
-      model: "gemini-4-neon-high",
-      readOnly: false,
-      newSession: false,
-    },
-  );
-
-  assert.match(
-    parseAgyCommandArgs("--model --new").error ?? "",
-    /Missing model/,
-  );
-});
 
 test("buildPermissionChoices disambiguates duplicate option labels", () => {
   const choices = buildPermissionChoices([
@@ -193,7 +156,7 @@ test("AgyAcpSession pauses turn timeout while waiting on permission approval", a
   }
 });
 
-test("extension /agy command injects CustomMessage, supports --read-only, --new, completions, and lifecycle cleanup", async () => {
+test("extension /agy sends prompts verbatim, toggles read-only & model via menu, and shares session with tool", async () => {
   const handlers = new Map();
   const sentMessages = [];
   let registeredCommand;
@@ -216,76 +179,101 @@ test("extension /agy command injects CustomMessage, supports --read-only, --new,
     },
   };
 
-  createAntigravityExtension(mockSessionOptions)(pi);
+  createAgyExtension(mockSessionOptions)(pi);
 
   const notifications = [];
   const selectCalls = [];
+  const queuedChoices = [];
+  const theme = {
+    fg: (_c, t) => t,
+    bg: (_c, t) => t,
+    bold: (t) => t,
+  };
+  const keybindings = { matches: () => false };
+  const fakeTui = { requestRender() {} };
+
   const baseCtx = {
     cwd: process.cwd(),
-    mode: "rpc",
+    mode: "tui",
     hasUI: true,
     signal: undefined,
     ui: {
+      theme,
       notify(msg, type) {
         notifications.push({ msg, type });
       },
       async select(title, options, opts) {
         selectCalls.push({ title, options, opts });
+        if (queuedChoices.length > 0) {
+          const matcher = queuedChoices.shift();
+          return options.find((opt) => matcher(opt));
+        }
         return options[0];
       },
       async editor() {
         return undefined;
       },
+      custom(factory) {
+        return new Promise((resolve) => {
+          let component;
+          component = factory(fakeTui, theme, keybindings, (value) => {
+            component?.dispose?.();
+            resolve(value);
+          });
+        });
+      },
     },
   };
 
   try {
-    // 1. Read-only mode auto-denies without prompting UI.
+    // 1. Prompt starting with -- is passed verbatim (no flag parsing).
     await registeredCommand.handler(
-      "--read-only [need-permission] audit",
+      "--literal [need-permission] check",
       baseCtx,
     );
-    assert.equal(selectCalls.length, 0);
+    assert.equal(selectCalls.length, 1);
+    assert.equal(selectCalls[0].opts?.blockedKind, "permission");
+    assert.match(selectCalls[0].title, /src\/index\.ts:10/);
+    assert.match(selectCalls[0].title, /npm test/);
     assert.equal(sentMessages.length, 1);
     assert.equal(sentMessages[0].message.customType, CUSTOM_MESSAGE_TYPE);
     assert.deepEqual(sentMessages[0].options, { triggerTurn: false });
     assert.match(
       sentMessages[0].message.details.responseText,
-      /permission=cancelled/,
+      /Turn 1 .*permission=selected:allow_once: --literal/,
     );
 
-    // 2. Completions now know live ACP models from the warm session.
-    const modelCompletions =
-      registeredCommand.getArgumentCompletions("--model neon-h");
-    assert.ok(
-      modelCompletions?.some((item) => item.label === "gemini-4-neon-high"),
-    );
-
-    // 3. Interactive mode prompts with rich details and blockedKind: "permission".
-    await registeredCommand.handler("[need-permission] execute", baseCtx);
-    assert.equal(selectCalls.length, 1);
-    assert.equal(selectCalls[0].opts?.blockedKind, "permission");
-    assert.match(selectCalls[0].title, /src\/index\.ts:10/);
-    assert.match(selectCalls[0].title, /npm test/);
+    // 2. Toggle Read-only via bare /agy menu; subsequent run auto-denies without prompting.
+    queuedChoices.push((opt) => opt.includes("switch to Read-only"));
+    await registeredCommand.handler("", baseCtx);
+    const selectCountAfterToggle = selectCalls.length;
+    await registeredCommand.handler("[need-permission] audit", baseCtx);
+    assert.equal(selectCalls.length, selectCountAfterToggle);
     assert.match(
       sentMessages[1].message.details.responseText,
-      /Turn 2 .*permission=selected:allow_once/,
+      /Turn 2 .*permission=cancelled/,
     );
 
-    // 4. --new resets the warm session (Turn count restarts at 1).
-    await registeredCommand.handler("--new fresh start", baseCtx);
-    assert.match(sentMessages[2].message.details.responseText, /Turn 1 /);
+    // 3. Switch model via bare /agy menu.
+    queuedChoices.push(
+      (opt) => opt === "Switch model...",
+      (opt) => opt.includes("gemini-4-neon-high"),
+    );
+    await registeredCommand.handler("", baseCtx);
 
-    // 5. Tool call shares the warm session (Turn 2) and respects per-call signal.
+    // 4. Reset session via bare /agy menu; next tool call starts at Turn 1.
+    queuedChoices.push((opt) => opt === "Reset session");
+    await registeredCommand.handler("", baseCtx);
+
     const toolRes = await registeredTool.execute(
       "call-1",
-      { task: "tool follow up", readOnly: true },
+      { task: "tool follow up" },
       undefined,
       undefined,
       baseCtx,
     );
     assert.equal(toolRes.isError, undefined);
-    assert.match(toolRes.content[0].text, /Turn 2 /);
+    assert.match(toolRes.content[0].text, /Turn 1 /);
   } finally {
     await handlers.get("session_shutdown")?.(
       { type: "session_shutdown", reason: "quit" },

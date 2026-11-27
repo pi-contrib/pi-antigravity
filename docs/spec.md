@@ -1,8 +1,8 @@
-# pi-antigravity UX & Architecture Specification
+# pi-agy UX & Architecture Specification
 
 ## 1. Purpose & Non-Goals
 
-`@pi-contrib/pi-antigravity` integrates the official Antigravity CLI (`agy`) into Pi as an **on-demand co-agent** over the documented ACP v1 stdio protocol (`agy acp`).
+`@pi-contrib/pi-agy` integrates the official Antigravity CLI (`agy`) into Pi as an **on-demand co-agent** over the documented ACP v1 stdio protocol (`agy acp`).
 
 ### Guardrails & Non-Goals
 - **Not a `/model` provider:** Until Google documents a model-only ACP contract ([Issue #1](./issue-1-evaluation.md)), this package does not register synthetic models or sentinel auth in Pi's `/model` or `/login` menus.
@@ -16,12 +16,12 @@
 ## 2. Conversation & Context Model
 
 ### Manual `/agy` Runs
-- Completed `/agy` runs inject **one** `CustomMessage` (`customType: "antigravity-delegation"`) via `pi.sendMessage(..., { triggerTurn: false })` instead of two TUI-only `CustomEntry` rows.
+- Completed `/agy` runs inject **one** `CustomMessage` (`customType: "agy-delegation"`) via `pi.sendMessage(..., { triggerTurn: false })` instead of two TUI-only `CustomEntry` rows.
 - **Why:** Follow-up prompts in Pi (e.g., *"Fix issue #1 from Antigravity's review"*) immediately see both the delegated task and Antigravity's answer in session context without automatically burning a Pi LLM turn.
 - **Context safety:** The LLM-facing `content` string wraps the task, metadata, and response in `<antigravity_delegation>` tags and truncates using Pi's `truncateHead()` (`DEFAULT_MAX_BYTES` = 50 KB, `DEFAULT_MAX_LINES` = 2,000) so large outputs never overflow Pi's context window. The TUI renderer reads the full display response (bounded at `MAX_OUTPUT_CHARS` = 200,000) from `message.details`.
 - **Cancelled runs:** Pressing `Esc` during `/agy` aborts the turn and shows an info notification (`Antigravity delegation cancelled`) without polluting Pi's LLM context. Failed runs notify or render an error card without injecting broken context.
 
-### LLM-Callable `antigravity` Tool
+### LLM-Callable `agy` Tool
 - Registered with `executionMode: "sequential"` so concurrent tool calls cannot race on the shared ACP session.
 - **Parameters:**
   - `task: string` — Task instructions to send to Antigravity.
@@ -30,7 +30,7 @@
   - `newSession?: boolean` — Reset the warm ACP session before running this task.
 - **System prompt guidance (`promptSnippet` & `promptGuidelines`):**
   - `promptSnippet`: `"Delegate a task to the Antigravity CLI agent (agy) when explicitly requested by the user"`
-  - `promptGuidelines`: Instruct Pi's active model to call `antigravity` **only** when the user explicitly asks to consult, ask, or delegate to Antigravity / `agy`—never proactively on normal coding turns.
+  - `promptGuidelines`: Instruct Pi's active model to call `agy` **only** when the user explicitly asks to consult, ask, or delegate to Antigravity / `agy`—never proactively on normal coding turns.
 
 ---
 
@@ -51,27 +51,22 @@ Instead of cold-starting and killing `agy acp` on every invocation, the extensio
 
 ## 4. `/agy` Command Ergonomics
 
-Single slash command: `/agy` (short, matches the `agy` CLI binary name; no duplicate `/antigravity` alias cluttering the `/` menu).
+Single slash command: `/agy` (short, matches the `agy` CLI binary name; no duplicate `/antigravity` alias cluttering the `/` menu, and no CLI `--flags` competing with natural-language prose).
 
-### Direct Invocation & Leading Flags
+### Direct Invocation
 ```text
-/agy [--new] [--read-only] [--model <id>] <task>
-/agy --new
+/agy <task>
 ```
-- Leading flags are parsed only at the start of the argument string so natural-language tasks containing `--` are preserved verbatim.
-- `--new`: Resets the active ACP session. Used alone (`/agy --new`), it resets the session, shows `Antigravity session reset`, and returns. Combined with `<task>`, it starts a fresh session and runs `<task>`.
-- `--read-only`: Auto-denies ACP permission requests during this turn.
-- `--model <id>`: Switches the ACP session model before running `<task>` (or switches the model alone if no `<task>` follows).
-- **Autocomplete (`getArgumentCompletions`):** Completes leading flags (`--new`, `--read-only`, `--model `) and, once a warm session has discovered models, completes valid model IDs after `--model `.
+- Sends `<task>` verbatim to Antigravity using the active session model and permission mode (Ask vs Read-only).
 
 ### Bare `/agy` Menu (TUI Mode)
-Running `/agy` with no arguments opens `ctx.ui.select` titled with live session state (e.g., `Antigravity · Gemini 4 Neon (High) · active session` or `Antigravity · idle`):
-1. **Delegate task...** — Opens `ctx.ui.editor("Delegate task to Antigravity:")` and runs if non-empty.
-2. **Delegate read-only task...** — Opens `ctx.ui.editor("Delegate read-only task to Antigravity:")` and runs with `readOnly: true`.
-3. **Switch model...** — Connects lazily if needed, displays live ACP models (`current` marked), and updates the session model.
+Running `/agy` with no arguments opens `ctx.ui.select` titled with live session state (e.g., `Antigravity · Gemini 4 Neon (High) · active session · read-only` or `Antigravity · idle`):
+1. **Delegate task...** — Opens `ctx.ui.editor` and runs if non-empty.
+2. **Switch model...** — Connects lazily if needed, displays live ACP models (`current` marked), and updates the session model.
+3. **Permissions: Ask / Read-only** — Toggles session permission mode between interactive prompts (`Ask`) and auto-deny (`Read-only`).
 4. **Reset session** — Closes the active ACP session/process (shown when a session is active).
 
-*(In non-TUI modes, bare `/agy` notifies `Usage: /agy [--new] [--read-only] [--model <id>] <task>`.)*
+*(In non-TUI modes, bare `/agy` notifies `Usage: /agy <task>`.)*
 
 ---
 
@@ -129,9 +124,9 @@ Rendered inside a single `Box(outputPad, 1, customMessageBg)`:
   - *Expanded (`Ctrl+O`):* Full chronological list of all thoughts and tool calls (not capped at 6)
 - **Response body:** Rendered as **full themed `Markdown`** (`getMarkdownTheme()`) in both collapsed and expanded states, since the user explicitly asked `/agy` to read the output.
 
-### `antigravity` Tool Card (`renderCall` + `renderResult`, default shell)
+### `agy` Tool Card (`renderCall` + `renderResult`, default shell)
 Rendered inside Pi's standard `ToolExecutionComponent` box (`padding 0, 0` on child components):
-- **`renderCall`:** `antigravity` (`toolTitle` bold) + optional model badge (`text`) + `[read-only]` / `[new]` tags (`muted`) + compact task preview (`dim`; full multiline task when `expanded`).
+- **`renderCall`:** `agy` (`toolTitle` bold) + optional model badge (`text`) + `[read-only]` / `[new]` tags (`muted`) + compact task preview (`dim`; full multiline task when `expanded`).
 - **`renderResult` (final):**
   - Status summary line: `<icon> <outcome>` + model + `toolTimerText` (`Took 12.4s`) + step count (`3 steps`).
   - *Collapsed:* Renders response as themed `Markdown` truncated cleanly to **15 visual lines** (`truncateToVisualLines`) with `… N more lines (<keyHint("app.tools.expand", "to expand")>)`.
