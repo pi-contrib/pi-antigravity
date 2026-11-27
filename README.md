@@ -1,59 +1,64 @@
-# pi-agy
+# Pi Agy
 
-Delegate tasks from [Pi](https://pi.dev) to the official [Antigravity CLI](https://antigravity.google/docs/install?tab=cli) (`agy`) over ACP v1 stdio.
+> Delegate tasks from [Pi](https://pi.dev) to Google's [Antigravity CLI](https://antigravity.google/docs/install?tab=cli) (`agy`) over ACP — live streaming, `Esc` cancel, interactive permissions, and shared conversation context.
 
-- **`/agy <task>`** — Run Antigravity directly from Pi with live streaming progress, `Esc` cancellation, and interactive permission approval. Completed results are added silently to Pi's conversation context so follow-up prompts to Pi can reference them immediately.
-- **`agy` tool** — Lets Pi's active model delegate to `agy` when you explicitly ask it to (e.g., *"Ask Antigravity to review `src/auth.ts`"*).
+[![CI](https://github.com/pi-contrib/pi-agy/actions/workflows/ci.yml/badge.svg)](https://github.com/pi-contrib/pi-agy/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/pi-contrib/pi-agy)](https://github.com/pi-contrib/pi-agy/releases/latest)
+[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
+
+## How it works
+
+Pi Agy connects Pi to your signed-in `agy` CLI over the official ACP v1 stdio protocol (`agy acp`):
+
+- **`/agy <task>`** — Runs Antigravity directly from Pi inside a cancellable (`Esc`) live streaming panel showing phase, model, elapsed time, recent tool steps, and a live response tail. Completed results are saved silently as a Pi `CustomMessage` (`triggerTurn: false`) so your next message to Pi can reference Antigravity's output without burning an extra Pi turn.
+- **`/agy` menu** — Running `/agy` with no arguments opens an interactive menu to draft a multi-line task, switch models from the live ACP model list, toggle **Permissions: Ask / Read-only**, or reset the active session.
+- **`agy` tool** — Lets Pi's active model delegate to Antigravity sequentially when you explicitly ask it to (e.g., *"Ask Antigravity to review `src/auth.ts`"*), with `Ctrl+O` expanding the full step log and Markdown output.
 - **Warm ACP session** — Reuses a lazy, session-scoped `agy acp` process across follow-up turns in the same Pi session, and resets automatically on `/new`, `/fork`, `/resume`, `/reload`, `/tree` branch switches, or exit.
 
-> **Scope note:** This is an explicit co-agent delegation extension, not a native `/model` provider. Antigravity owns its internal agent loop and tools over ACP. See [Issue #1 evaluation](./docs/issue-1-evaluation.md) and the [UX & Architecture Spec](./docs/spec.md).
+> **Scope note:** Pi Agy is an explicit co-agent delegation extension, not a native `/model` provider. Antigravity retains its own agent loop and tools over ACP. See the [Issue #1 evaluation](docs/issue-1-evaluation.md) and [UX & Architecture Spec](docs/spec.md).
 
-## Install and sign in
+## Requirements
 
-Use Node.js 22+ and install `agy` from the [official Antigravity distribution](https://antigravity.google/docs/install?tab=cli). Sign in outside Pi:
+- Pi 1.6.1 or newer; Node.js 22+
+- The official [Antigravity CLI (`agy`)](https://antigravity.google/docs/install?tab=cli) on `PATH`, signed in outside Pi:
 
 ```sh
 agy --version
 agy acp --login
 ```
 
-The extension never installs `agy`, asks for an API key, or reads private CLI credential or session files. It launches `agy` from `PATH` in Pi's active working directory.
+The extension never installs `agy`, asks for an API key, or reads private CLI credential or session files.
 
-## Usage
+## Installation
 
-Load locally for one Pi session:
+Install the latest code from GitHub without a registry login:
 
 ```sh
-npm ci --ignore-scripts
-npm run check
-npm run lint
-npm test
-pi -e "$PWD"
+pi install git:github.com/pi-contrib/pi-agy
 ```
 
-### Slash command (`/agy`)
+Or, after configuring npm authentication for `npm.pkg.github.com` and the `@pi-contrib` scope, install the latest release from GitHub Packages:
+
+```sh
+pi install npm:@pi-contrib/pi-agy
+```
+
+For a reproducible install, append a release tag (for GitHub) or a version (for npm). Restart Pi or run `/reload`.
+
+## Usage
 
 ```text
 /agy Review the current project and report the three most important issues.
 /agy
 ```
 
-- **`/agy <task>`** sends your prompt verbatim to Antigravity using the active session settings.
-- **Bare `/agy`** opens an interactive menu in TUI mode: *Delegate task…* (multi-line editor), *Switch model…* (live ACP model list), *Permissions: Ask / Read-only* (stateful toggle), and *Reset session*.
-- **Live progress & cancel:** In TUI mode, `/agy` replaces the editor with a bordered streaming panel showing phase, model, elapsed time, recent tool steps, and a live response tail. Press `Esc` to cancel at any time.
-- **Follow-ups:** Results render in a single card with full Markdown (`Ctrl+O` toggles the full tool/thought step log) and are saved as a Pi `CustomMessage` (`triggerTurn: false`) so your next message to Pi can act on Antigravity's output.
+- When `agy` requests permission to edit files or run commands, Pi pauses the 5-minute turn deadline and shows the action details (file paths / command summary) alongside ACP's approval choices.
+- Toggle **Permissions: Read-only** in the `/agy` menu (or pass `readOnly: true` in the `agy` tool) to auto-deny permission prompts during unattended reviews.
+- In non-interactive modes (`print`, `json`), permission requests are always denied. The extension never passes `--dangerously-skip-permissions`.
 
-### Permissions & read-only mode
+## Development
 
-When `agy` requests permission to edit files or run commands, Pi pauses the 5-minute turn deadline and shows the action details (file paths / command summary) alongside ACP's approval choices.
-
-- Toggle **Permissions: Read-only** in the `/agy` menu (or pass `readOnly: true` in the `agy` tool) to auto-deny permission prompts without interrupting reviews.
-- In non-interactive modes (`print`, `json`), permission requests are always denied.
-- The extension never passes `--dangerously-skip-permissions`.
-
-## Verification
-
-Credential-free checks:
+Use Node.js 22 locally or enter the Nix dev shell with `nix develop`:
 
 ```sh
 npm ci --ignore-scripts
@@ -61,12 +66,20 @@ npm run check
 npm run lint
 npm test
 npm pack --dry-run
+nix flake check
+pi -e ./src/index.ts
 ```
 
-Optional real smoke test (never in CI):
+Run `npm run format` to apply Biome formatting, import sorting, and safe lint fixes. Automated tests use a mock stdio ACP server and never require a signed-in `agy`.
+
+Optional real smoke test in a disposable workspace with a signed-in `agy`:
 
 ```text
 /agy Reply with exactly: ACP smoke test passed.
 ```
 
-Run it in a disposable workspace with a signed-in `agy`.
+Release Please opens release PRs from conventional commits on `main`. Merging one updates the manifest and changelog, tags `vX.Y.Z`, creates a GitHub Release, and publishes `@pi-contrib/pi-agy` to GitHub Packages after CI passes. Configure Actions to create pull requests and allow `GITHUB_TOKEN` package publication in the organization.
+
+## License
+
+MIT.

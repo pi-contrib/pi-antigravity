@@ -1,8 +1,7 @@
 {
   "name": "@pi-contrib/pi-agy",
   "version": "0.1.0",
-  "private": true,
-  "description": "Pi extension for explicit co-agent delegation to the official Antigravity CLI (agy) over ACP",
+  "description": "Delegate tasks from Pi to Google's Antigravity CLI (agy) over ACP — live streaming, interactive permissions, and shared context",
   "license": "MIT",
   "type": "module",
   "repository": "https://github.com/pi-contrib/pi-agy.git",
@@ -10,7 +9,8 @@
     "pi-package",
     "antigravity",
     "agy",
-    "acp"
+    "acp",
+    "coding-agent"
   ],
   "engines": {
     "node": ">=22"
@@ -26,6 +26,9 @@
     "extensions": [
       "./src/index.ts"
     ]
+  },
+  "publishConfig": {
+    "registry": "https://npm.pkg.github.com"
   },
   "scripts": {
     "check": "tsc --noEmit",

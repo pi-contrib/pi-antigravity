@@ -1,5 +1,5 @@
 {
-  description = "pi-agy — Pi extension for co-agent delegation to the Antigravity CLI (agy)";
+  description = "pi-agy — Antigravity CLI (agy) co-agent delegation for Pi";
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixpkgs-unstable";
     flake-utils.url = "github:numtide/flake-utils";
@@ -15,6 +15,21 @@
         devShells.default = pkgs.mkShell {
           packages = [ pkgs.nodejs_22 ];
         };
+        # Pack check needs no registry access; CI runs tsc, Biome, and tests after npm ci.
+        checks.default =
+          pkgs.runCommand "pi-agy-check"
+            {
+              nativeBuildInputs = [ pkgs.nodejs_22 ];
+              src = ./.;
+            }
+            ''
+              export HOME="$TMPDIR" npm_config_cache="$TMPDIR/npm-cache"
+              cp -r "$src" work
+              chmod -R u+w work
+              cd work
+              npm pack --dry-run
+              touch "$out"
+            '';
       }
     );
 }
