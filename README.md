@@ -11,8 +11,8 @@
 Pi Antigravity connects Pi to your signed-in `agy` CLI over the official ACP v1 stdio protocol (`agy acp`):
 
 - **`/agy <task>`** — Runs Antigravity directly from Pi inside a cancellable (`Esc`) live streaming panel showing phase, model, elapsed time, recent tool steps, and a live response tail. Completed results are saved silently as a Pi `CustomMessage` (`triggerTurn: false`) so your next message to Pi can reference Antigravity's output without burning an extra Pi turn.
-- **`/agy` menu** — Running `/agy` with no arguments opens an interactive menu to draft a multi-line task, switch models from the live ACP model list, toggle **Permissions: Ask / Read-only**, or reset the active session.
-- **`agy` tool** — Lets Pi's active model delegate to Antigravity sequentially when you explicitly ask it to (e.g., *"Ask Antigravity to review `src/auth.ts`"*), with `Ctrl+O` expanding the full step log and Markdown output.
+- **`/agy` menu** — Running `/agy` with no arguments opens an action menu (`Delegate task...`, `Settings...`, and `Reset session`) whose title shows the current configuration. **Settings** is a persistent screen in Pi's `/settings` style: `Enter`/`Space` cycles **Permissions** (`Ask` / `Read-only`) and **Share Pi conversation** in place; **Model** opens a picker fed by the live ACP model list; `Esc` returns to the action menu so you can configure and then delegate in one go.
+- **`agy` tool** — Lets Pi's active model delegate to Antigravity sequentially when you explicitly ask it to (e.g., *"Ask Antigravity to review `src/auth.ts`"*), with optional `model`, `readOnly`, `context`, and `newSession` parameters, and `Ctrl+O` expanding the full step log and Markdown output.
 - **Warm ACP session** — Reuses a lazy, session-scoped `agy acp` process across follow-up turns in the same Pi session, and resets automatically on `/new`, `/fork`, `/resume`, `/reload`, `/tree` branch switches, or exit.
 
 > **Scope note:** Pi Antigravity is an explicit co-agent delegation extension, not a native `/model` provider. Antigravity retains its own agent loop and tools over ACP.
@@ -53,7 +53,8 @@ For a reproducible install, append a release tag (for GitHub) or a version (for 
 ```
 
 - When `agy` requests permission to edit files or run commands, Pi pauses the 5-minute turn deadline and shows the action details (file paths / command summary) alongside ACP's approval choices.
-- Toggle **Permissions: Read-only** in the `/agy` menu (or pass `readOnly: true` in the `agy` tool) to auto-deny permission prompts during unattended reviews.
+- Set **Permissions** to `Read-only` in `/agy` → `Settings...` (or pass `readOnly: true` in the `agy` tool) to auto-deny permission prompts during unattended reviews.
+- **Sharing Pi context** — By default Antigravity receives only your task (plus whatever it reads from the repo itself). Turn on **Share Pi conversation** in `/agy` → `Settings...`, or pass `context: true` to the `agy` tool, to prepend a `<pi_conversation>` transcript of the current Pi branch: user and assistant messages, tool calls, trimmed tool and `!` shell output, and compaction summaries. Newest messages win within a ~24k-character budget, secrets are redacted, thinking and earlier Antigravity delegations are left out, and a warm session only receives messages it hasn't seen yet. Without the toggle, just reference files by path — Antigravity reads them itself.
 - In non-interactive modes (`print`, `json`), permission requests are always denied. The extension never passes `--dangerously-skip-permissions`.
 
 ## Development

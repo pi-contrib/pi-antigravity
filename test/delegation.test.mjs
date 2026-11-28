@@ -5,13 +5,16 @@ import {
   AgyAcpError,
   AgyAcpSession,
   formatPermissionDetails,
+  redactSecrets,
 } from "../src/acp-client.ts";
 import {
   buildContextContent,
   buildPermissionChoices,
+  buildPiContextPreamble,
   CUSTOM_MESSAGE_TYPE,
   createAgyExtension,
   truncateForLlm,
+  withPiContext,
 } from "../src/index.ts";
 
 const mockAcpPath = fileURLToPath(new URL("./mock-acp.mjs", import.meta.url));
@@ -191,6 +194,8 @@ test("extension /agy sends prompts verbatim, toggles read-only & model via menu,
   };
   const keybindings = { matches: () => false };
   const fakeTui = { requestRender() {} };
+  const settingsScripts = [];
+  const ESC_MENU = () => false;
 
   const baseCtx = {
     cwd: process.cwd(),
@@ -220,6 +225,15 @@ test("extension /agy sends prompts verbatim, toggles read-only & model via menu,
             component?.dispose?.();
             resolve(value);
           });
+          if (
+            component.render(100).join("\n").includes("Antigravity settings")
+          ) {
+            const script = settingsScripts.shift() ?? (async () => {});
+            setTimeout(async () => {
+              await script(component);
+              component.handleInput("\x1b");
+            }, 0);
+          }
         });
       },
     },
@@ -243,8 +257,12 @@ test("extension /agy sends prompts verbatim, toggles read-only & model via menu,
       /Turn 1 .*permission=selected:allow_once: --literal/,
     );
 
-    // 2. Toggle Read-only via bare /agy menu; subsequent run auto-denies without prompting.
-    queuedChoices.push((opt) => opt.includes("switch to Read-only"));
+    // 2. Toggle Read-only via /agy Settings; subsequent run auto-denies without prompting.
+    queuedChoices.push((opt) => opt === "Settings...", ESC_MENU);
+    settingsScripts.push(async (panel) => {
+      panel.handleInput("\x1b[B"); // Permissions
+      panel.handleInput("\r"); // Ask -> Read-only
+    });
     await registeredCommand.handler("", baseCtx);
     const selectCountAfterToggle = selectCalls.length;
     await registeredCommand.handler("[need-permission] audit", baseCtx);
@@ -254,15 +272,24 @@ test("extension /agy sends prompts verbatim, toggles read-only & model via menu,
       /Turn 2 .*permission=cancelled/,
     );
 
-    // 3. Switch model via bare /agy menu.
-    queuedChoices.push(
-      (opt) => opt === "Switch model...",
-      (opt) => opt.includes("gemini-4-neon-high"),
-    );
+    // 3. Switch model via the Settings model picker.
+    queuedChoices.push((opt) => opt === "Settings...", ESC_MENU);
+    settingsScripts.push(async (panel) => {
+      panel.handleInput("\r"); // open Model picker
+      panel.handleInput("\x1b[B");
+      panel.handleInput("\r"); // gemini-4-neon-high
+      for (let i = 0; i < 100; i += 1) {
+        if (/Model\s+Gemini 4 Neon \(High\)/.test(panel.render(100).join("\n")))
+          break;
+        await new Promise((resolve) => setTimeout(resolve, 10));
+      }
+    });
     await registeredCommand.handler("", baseCtx);
+    const menuTitle = selectCalls.at(-1).title;
+    assert.match(menuTitle, /Gemini 4 Neon \(High\) · Read-only/);
 
     // 4. Reset session via bare /agy menu; next tool call starts at Turn 1.
-    queuedChoices.push((opt) => opt === "Reset session");
+    queuedChoices.push((opt) => opt === "Reset session", ESC_MENU);
     await registeredCommand.handler("", baseCtx);
 
     const toolRes = await registeredTool.execute(
@@ -278,6 +305,273 @@ test("extension /agy sends prompts verbatim, toggles read-only & model via menu,
     await handlers.get("session_shutdown")?.(
       { type: "session_shutdown", reason: "quit" },
       baseCtx,
+    );
+  }
+});
+
+test("redactSecrets masks Google, Anthropic/OpenAI, and bearer credentials but keeps newlines", () => {
+  const input = [
+    "gcloud token ya29.fakeFakeFake123",
+    "key=AIzaFAKEfakeFAKE0123456789",
+    "ANTHROPIC=sk-ant-fake0000000000000",
+    "OPENAI=sk-fake00000000000000",
+    "Authorization: Bearer fake.jwt.value",
+  ].join("\n");
+  const out = redactSecrets(input);
+  assert.equal(out.split("\n").length, 5);
+  assert.doesNotMatch(out, /fakeFakeFake123|FAKEfakeFAKE|fake0000|fake.jwt/);
+  assert.match(out, /ya29\.<redacted>/);
+  assert.match(out, /AIza<redacted>/);
+  assert.match(out, /sk-ant-<redacted>/);
+  assert.match(out, /sk-<redacted>/);
+  assert.match(out, /Bearer <redacted>/);
+});
+
+test("buildPiContextPreamble renders a bounded, redacted transcript and skips earlier agy delegations", () => {
+  const messages = [
+    { role: "user", content: "Old message ".repeat(50), timestamp: 1 },
+    {
+      role: "user",
+      content: [{ type: "text", text: "Refactor the parser" }],
+      timestamp: 2,
+    },
+    {
+      role: "assistant",
+      content: [
+        { type: "thinking", thinking: "private reasoning" },
+        { type: "text", text: "Reading the parser first." },
+        {
+          type: "toolCall",
+          name: "read",
+          arguments: { path: "src/parser.ts" },
+        },
+        { type: "toolCall", name: "agy", arguments: { task: "hidden" } },
+      ],
+      timestamp: 3,
+    },
+    {
+      role: "toolResult",
+      toolName: "read",
+      content: [
+        {
+          type: "text",
+          text: "export const key = 'AIzaFAKEfakeFAKE0123456789';",
+        },
+      ],
+      timestamp: 4,
+    },
+    {
+      role: "toolResult",
+      toolName: "agy",
+      content: [{ type: "text", text: "earlier agy answer" }],
+      timestamp: 5,
+    },
+    {
+      role: "custom",
+      customType: CUSTOM_MESSAGE_TYPE,
+      content: "earlier /agy result",
+      timestamp: 6,
+    },
+    {
+      role: "bashExecution",
+      command: "npm test",
+      output: "1 failing",
+      exitCode: 1,
+      timestamp: 7,
+    },
+    { role: "compactionSummary", summary: "We set up the repo.", timestamp: 8 },
+  ];
+
+  const full = buildPiContextPreamble(messages);
+  assert.ok(full);
+  assert.match(full.text, /^<pi_conversation>\n/);
+  assert.match(full.text, /<\/pi_conversation>$/);
+  assert.match(full.text, /User:\nRefactor the parser/);
+  assert.match(
+    full.text,
+    /Pi:\nReading the parser first\.\n→ read \{"path":"src\/parser\.ts"\}/,
+  );
+  assert.match(full.text, /← read result:/);
+  assert.match(full.text, /AIza<redacted>/);
+  assert.match(full.text, /User ran \$ npm test \(exit 1\):\n1 failing/);
+  assert.match(
+    full.text,
+    /Summary of earlier conversation:\nWe set up the repo\./,
+  );
+  assert.doesNotMatch(
+    full.text,
+    /private reasoning|hidden|earlier agy answer|earlier \/agy result|FAKEfakeFAKE/,
+  );
+  assert.equal(full.messageCount, 6);
+  assert.equal(full.omittedCount, 0);
+  assert.equal(full.latestTimestamp, 8);
+
+  // Newest messages win within the budget; older ones are counted as omitted.
+  const bounded = buildPiContextPreamble(messages, { maxChars: 300 });
+  assert.ok(bounded);
+  assert.ok(bounded.messageCount < full.messageCount);
+  assert.ok(bounded.omittedCount > 0);
+  assert.match(bounded.text, /earlier messages omitted/);
+  assert.match(bounded.text, /We set up the repo/);
+  assert.doesNotMatch(bounded.text, /Old message/);
+
+  // Incremental windows only include messages newer than what was shared.
+  const delta = buildPiContextPreamble(messages, { sinceTimestamp: 7 });
+  assert.ok(delta);
+  assert.equal(delta.messageCount, 1);
+  assert.match(delta.text, /continues the Pi context shared with you earlier/);
+  assert.equal(
+    buildPiContextPreamble(messages, { sinceTimestamp: 8 }),
+    undefined,
+  );
+
+  assert.equal(withPiContext("task", undefined), "task");
+  assert.match(
+    withPiContext("do it", full),
+    /<\/pi_conversation>\n\nTask:\ndo it$/,
+  );
+});
+
+test("the sticky Share Pi conversation setting and the tool context flag share Pi messages once per warm session", async () => {
+  const handlers = new Map();
+  const sentMessages = [];
+  let registeredCommand;
+  let registeredTool;
+  createAgyExtension(mockSessionOptions)({
+    on(event, handler) {
+      handlers.set(event, handler);
+      return () => {};
+    },
+    registerMessageRenderer() {},
+    registerTool(tool) {
+      registeredTool = tool;
+    },
+    registerCommand(_name, options) {
+      registeredCommand = options;
+    },
+    sendMessage(message, options) {
+      sentMessages.push({ message, options });
+    },
+  });
+
+  const piMessages = [
+    { role: "user", content: "Let us refactor the parser", timestamp: 1 },
+    {
+      role: "assistant",
+      content: [{ type: "text", text: "Sure, starting with tokens." }],
+      timestamp: 2,
+    },
+  ];
+  const queuedChoices = [];
+  const theme = { fg: (_c, t) => t, bg: (_c, t) => t, bold: (t) => t };
+  const ctx = {
+    cwd: process.cwd(),
+    mode: "tui",
+    hasUI: true,
+    signal: undefined,
+    sessionManager: {
+      buildSessionProjection: () => ({ messages: piMessages }),
+    },
+    ui: {
+      theme,
+      notify() {},
+      async select(_title, options) {
+        const matcher = queuedChoices.shift();
+        return matcher ? options.find((opt) => matcher(opt)) : undefined;
+      },
+      async editor() {
+        return undefined;
+      },
+      custom(factory) {
+        return new Promise((resolve) => {
+          const component = factory(
+            { requestRender() {} },
+            theme,
+            { matches: () => false },
+            resolve,
+          );
+          if (
+            component.render(100).join("\n").includes("Antigravity settings")
+          ) {
+            setTimeout(() => {
+              component.handleInput("\x1b[B");
+              component.handleInput("\x1b[B"); // Share Pi conversation
+              component.handleInput("\r");
+              component.handleInput("\x1b");
+            }, 0);
+          } else {
+            // Live delegation panel: resolves via done() when the turn ends.
+          }
+        });
+      },
+    },
+  };
+  const runTool = (params) =>
+    registeredTool.execute("call", params, undefined, undefined, ctx);
+
+  try {
+    // Off by default: only the task is sent.
+    const plain = await runTool({ task: "plain task" });
+    assert.doesNotMatch(plain.content[0].text, /pi_conversation/);
+    assert.equal(plain.details.contextMessages, undefined);
+
+    // Per-call opt-in sends the full window to the warm session.
+    const first = await runTool({ task: "first task", context: true });
+    assert.match(first.content[0].text, /<pi_conversation>/);
+    assert.match(first.content[0].text, /Let us refactor the parser/);
+    assert.match(first.content[0].text, /Task:\nfirst task/);
+    assert.equal(first.details.task, "first task");
+    assert.equal(first.details.contextMessages, 2);
+
+    // A follow-up only carries messages the warm session has not seen.
+    piMessages.push({ role: "user", content: "Now add tests", timestamp: 3 });
+    const second = await runTool({ task: "second task", context: true });
+    assert.match(second.content[0].text, /Now add tests/);
+    assert.match(second.content[0].text, /continues the Pi context/);
+    assert.doesNotMatch(second.content[0].text, /refactor the parser/);
+    assert.equal(second.details.contextMessages, 1);
+
+    // Nothing new: no preamble at all.
+    const third = await runTool({ task: "third task", context: true });
+    assert.doesNotMatch(third.content[0].text, /pi_conversation/);
+
+    // Sticky toggle via /agy Settings applies to /agy tasks.
+    queuedChoices.push((opt) => opt === "Settings...");
+    await registeredCommand.handler("", ctx);
+    piMessages.push({
+      role: "user",
+      content: "Check the lexer too",
+      timestamp: 4,
+    });
+    await registeredCommand.handler("slash task", ctx);
+    const slash = sentMessages.at(-1).message;
+    assert.match(slash.details.responseText, /Check the lexer too/);
+    assert.equal(slash.details.task, "slash task");
+    assert.equal(slash.details.contextMessages, 1);
+    assert.match(slash.content, /Task: slash task/);
+
+    // A fresh session gets the full bounded window again.
+    const fresh = await runTool({ task: "fresh", newSession: true });
+    assert.match(fresh.content[0].text, /Let us refactor the parser/);
+    assert.match(fresh.content[0].text, /Check the lexer too/);
+    assert.match(fresh.content[0].text, /Turn 1 /);
+
+    // Explicit context: false overrides the sticky setting.
+    piMessages.push({ role: "user", content: "One more", timestamp: 5 });
+    const optOut = await runTool({ task: "opt out", context: false });
+    assert.doesNotMatch(optOut.content[0].text, /pi_conversation/);
+
+    // New Pi session resets the sticky toggle.
+    await handlers.get("session_start")?.(
+      { type: "session_start", reason: "new" },
+      ctx,
+    );
+    const afterNew = await runTool({ task: "after new" });
+    assert.doesNotMatch(afterNew.content[0].text, /pi_conversation/);
+  } finally {
+    await handlers.get("session_shutdown")?.(
+      { type: "session_shutdown", reason: "quit" },
+      ctx,
     );
   }
 });
