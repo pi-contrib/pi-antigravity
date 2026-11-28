@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.2.0](https://github.com/pi-contrib/pi-antigravity/compare/v0.1.1...v0.2.0) (2026-11-28)
+
+
+### Features
+
+* share Pi conversation context and add /agy settings screen ([dffa66b](https://github.com/pi-contrib/pi-antigravity/commit/dffa66b838d7de8f1859bc350aff1e1c2365a9c7))
+
 ## [0.1.1](https://github.com/pi-contrib/pi-antigravity/compare/v0.1.0...v0.1.1) (2026-11-28)
 
 

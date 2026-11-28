@@ -1,6 +1,6 @@
 {
   "name": "@pi-contrib/pi-antigravity",
-  "version": "0.1.1",
+  "version": "0.2.0",
   "description": "Delegate tasks from Pi to Google's Antigravity CLI (agy) over ACP — live streaming, interactive permissions, and shared context",
   "license": "MIT",
   "type": "module",
