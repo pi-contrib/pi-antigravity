@@ -1,21 +1,36 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
+import { QuestionPanel } from "@pi-contrib/pi-tui";
 import {
+  AGY_QUESTION_INSTRUCTIONS,
   AgyAcpError,
   AgyAcpSession,
   formatPermissionDetails,
+  formatQuestionAnswers,
+  parseAskQuestions,
+  parseQuestionAnswers,
   redactSecrets,
+  supportsSystemPromptAppend,
 } from "../src/acp-client.ts";
 import {
+  AGY_FINISHED_NOTE,
   buildContextContent,
   buildPermissionChoices,
   buildPiContextPreamble,
   CUSTOM_MESSAGE_TYPE,
+  collectQuestionAnswers,
   createAgyExtension,
+  formatTaskLines,
+  QUESTIONS_DISMISSED_NOTE,
   truncateForLlm,
   withPiContext,
 } from "../src/index.ts";
+
+const ENTER = "\r";
+const ESC = "\x1b";
+const SPACE = " ";
+const DOWN = "\x1b[B";
 
 const mockAcpPath = fileURLToPath(new URL("./mock-acp.mjs", import.meta.url));
 const mockSessionOptions = {
@@ -574,4 +589,346 @@ test("the sticky Share Pi conversation setting and the tool context flag share P
       ctx,
     );
   }
+});
+
+test("parseAskQuestions validates payloads and formatQuestionAnswers numbers the answers", () => {
+  assert.deepEqual(parseAskQuestions("t1", "nope"), []);
+  const parsed = parseAskQuestions("t1", [
+    { question: "Pick one?", options: ["(Recommended) A", "B", 3] },
+    { question: "Pick many?", options: ["X", "Y"], is_multi_select: true },
+    { question: "" },
+    null,
+  ]);
+  assert.deepEqual(parsed, [
+    {
+      id: "t1:0",
+      question: "Pick one?",
+      options: ["(Recommended) A", "B"],
+      multiSelect: false,
+    },
+    {
+      id: "t1:1",
+      question: "Pick many?",
+      options: ["X", "Y"],
+      multiSelect: true,
+    },
+  ]);
+  assert.equal(
+    formatQuestionAnswers([
+      { question: "Pick one?", answer: "A" },
+      { question: "Pick many?", answer: "X; Y" },
+    ]),
+    "Answers to your questions:\n1. Pick one?\n   Answer: A\n2. Pick many?\n   Answer: X; Y",
+  );
+});
+
+test("collectQuestionAnswers maps agy questions onto the shared panel's dialog fallback", async () => {
+  const questions = parseAskQuestions("t", [
+    { question: "One?", options: ["(Recommended) A", "B"] },
+    { question: "Many?", options: ["X", "Y", "Z"], is_multi_select: true },
+  ]);
+  const calls = [];
+  // RPC-style UI: no custom components, so the shared fallback dialogs run.
+  const rpc = (picks) => ({
+    hasUI: true,
+    mode: "rpc",
+    ui: {
+      async select(title, options) {
+        calls.push({ title, options });
+        const pick = picks.shift();
+        return pick ? options.find(pick) : undefined;
+      },
+      async input() {
+        return undefined;
+      },
+    },
+  });
+
+  const answers = await collectQuestionAnswers(
+    questions,
+    rpc([
+      (o) => o === "B",
+      (o) => o.endsWith("X"),
+      (o) => o.endsWith("Z"),
+      (o) => o === "Done selecting",
+    ]),
+    undefined,
+  );
+  assert.deepEqual(answers, {
+    prompt:
+      "Answers to your questions:\n1. One?\n   Answer: B\n2. Many?\n   Answer: X; Z",
+    finished: false,
+  });
+  assert.match(calls[0].title, /Antigravity asks \(1\/2\): One\?/);
+  // The "(Recommended)" marker is parsed, not shown raw.
+  assert.ok(calls[0].options.includes("A (recommended)"));
+  assert.ok(calls[0].options.some((o) => o.startsWith("Other")));
+  assert.ok(calls[0].options.includes("Skip (let Antigravity decide)"));
+  assert.ok(calls[0].options.includes("Finish questions"));
+
+  // Skip and Finish use agy's own wording; the shared panel stays agnostic.
+  const ended = await collectQuestionAnswers(
+    questions,
+    rpc([(o) => o.startsWith("Skip"), (o) => o === "Finish questions"]),
+    undefined,
+  );
+  assert.equal(ended.finished, true);
+  assert.equal(
+    ended.prompt,
+    `Answers to your questions:\n1. One?\n   Answer: No preference, use your recommendation.\n2. Many?\n   Answer: No preference, use your recommendation.\n\n${AGY_FINISHED_NOTE}`,
+  );
+
+  assert.equal(
+    await collectQuestionAnswers(questions, rpc([]), undefined),
+    undefined,
+  );
+  assert.equal(
+    await collectQuestionAnswers(
+      questions,
+      { hasUI: false, mode: "json", ui: {} },
+      undefined,
+    ),
+    undefined,
+  );
+});
+
+test("AgyAcpSession tells agy to ask through ask_question when it supports system prompt appends", async () => {
+  assert.equal(
+    supportsSystemPromptAppend({
+      agentCapabilities: {
+        _meta: { antigravity: { systemPrompt: { append: true } } },
+      },
+    }),
+    true,
+  );
+  assert.equal(supportsSystemPromptAppend({ agentCapabilities: {} }), false);
+  assert.equal(supportsSystemPromptAppend(undefined), false);
+
+  const session = new AgyAcpSession(process.cwd(), mockSessionOptions);
+  try {
+    const result = await session.runTurn("[sysprompt] hi", {
+      onPermission: async () => ({ outcome: "cancelled" }),
+    });
+    assert.ok(
+      result.text.includes(`systemPromptAppend=${AGY_QUESTION_INSTRUCTIONS}`),
+      result.text,
+    );
+    assert.match(AGY_QUESTION_INSTRUCTIONS, /ask_question tool/);
+  } finally {
+    await session.close();
+  }
+});
+
+test("AgyAcpSession surfaces deduped ask_question payloads", async () => {
+  const session = new AgyAcpSession(process.cwd(), mockSessionOptions);
+  try {
+    const asked = await session.runTurn("[ask] add login", {
+      onPermission: async () => ({ outcome: "cancelled" }),
+    });
+    assert.equal(asked.questions.length, 2);
+    assert.equal(asked.questions[1].multiSelect, true);
+    assert.ok(asked.activities.some((a) => a.includes("Asking questions")));
+    // agy replays the answered ask_question call next round; it must not resurface.
+    const answered = await session.runTurn(
+      formatQuestionAnswers([{ question: "Q", answer: "A" }]),
+      { onPermission: async () => ({ outcome: "cancelled" }) },
+    );
+    assert.deepEqual(answered.questions, []);
+    // A new call in a later round still surfaces.
+    const again = await session.runTurn("[ask] more", {
+      onPermission: async () => ({ outcome: "cancelled" }),
+    });
+    assert.equal(again.questions.length, 2);
+    const plain = await session.runTurn("no questions", {
+      onPermission: async () => ({ outcome: "cancelled" }),
+    });
+    assert.deepEqual(plain.questions, []);
+  } finally {
+    await session.close();
+  }
+});
+
+test("extension answers agy questions interactively for /agy and the agy tool", async () => {
+  const handlers = new Map();
+  const sentMessages = [];
+  let registeredCommand;
+  let registeredTool;
+  const pi = {
+    on(event, handler) {
+      handlers.set(event, handler);
+      return () => {};
+    },
+    registerMessageRenderer() {},
+    registerTool(tool) {
+      registeredTool = tool;
+    },
+    registerCommand(_name, options) {
+      registeredCommand = options;
+    },
+    sendMessage(message, options) {
+      sentMessages.push({ message, options });
+    },
+  };
+  createAgyExtension(mockSessionOptions)(pi);
+
+  const theme = { fg: (_c, t) => t, bg: (_c, t) => t, bold: (t) => t };
+  const panelScripts = [];
+  let panelOpens = 0;
+  const ctx = {
+    cwd: process.cwd(),
+    mode: "tui",
+    hasUI: true,
+    signal: undefined,
+    ui: {
+      theme,
+      notify() {},
+      async select() {
+        throw new Error("TUI questions must use the questionnaire panel");
+      },
+      async input() {
+        throw new Error("TUI questions must use the questionnaire panel");
+      },
+      async editor() {
+        return undefined;
+      },
+      custom(factory) {
+        return new Promise((resolve) => {
+          let component;
+          component = factory(
+            { requestRender() {} },
+            theme,
+            { matches: () => false },
+            (value) => {
+              component?.dispose?.();
+              resolve(value);
+            },
+          );
+          if (component instanceof QuestionPanel) {
+            panelOpens += 1;
+            const keys = panelScripts.shift() ?? [ESC];
+            queueMicrotask(() => {
+              for (const key of keys) component.handleInput(key);
+            });
+          }
+        });
+      },
+    },
+  };
+
+  try {
+    // /agy: answer one round in the panel, then the follow-up turn has no questions.
+    panelScripts.push([ENTER, DOWN, SPACE, DOWN, SPACE, ENTER]);
+    await registeredCommand.handler("[ask] add login", ctx);
+    // The replayed round-1 call must not reopen the panel in round 2.
+    assert.equal(panelOpens, 1);
+    assert.equal(sentMessages.length, 2);
+    const followUp = sentMessages[1].message.details.responseText;
+    assert.match(followUp, /Turn 2 .*Answers to your questions:/s);
+    assert.match(followUp, /Answer: Open self-signup/);
+    assert.match(followUp, /Answer: Email \+ password; Magic link/);
+
+    // Esc in the panel stops after one turn.
+    panelScripts.push([ESC]);
+    await registeredCommand.handler("[ask] again", ctx);
+    assert.equal(sentMessages.length, 3);
+
+    // Print mode never opens dialogs.
+    const logs = [];
+    const originalLog = console.log;
+    console.log = (...args) => logs.push(args.join(" "));
+    try {
+      await registeredCommand.handler("[ask] printed", {
+        ...ctx,
+        mode: "print",
+      });
+    } finally {
+      console.log = originalLog;
+    }
+    assert.equal(sentMessages.length, 3);
+    assert.ok(logs.some((line) => line.includes("[ask] printed")));
+
+    // agy tool: skip both questions; both rounds plus answers land in one result.
+    panelScripts.push([DOWN, DOWN, DOWN, ENTER, DOWN, DOWN, DOWN, DOWN, ENTER]);
+    const toolRes = await registeredTool.execute(
+      "call-1",
+      { task: "[ask] via tool" },
+      undefined,
+      undefined,
+      ctx,
+    );
+    assert.equal(toolRes.isError, undefined);
+    const text = toolRes.content[0].text;
+    assert.match(text, /\[ask\] via tool/);
+    assert.match(text, /User answered:/);
+    assert.match(text, /No preference/);
+    assert.equal(text.match(/Turn \d+ on/g)?.length, 2);
+    assert.ok(!text.includes(QUESTIONS_DISMISSED_NOTE));
+
+    // Dismissing the panel tells Pi's model not to answer on the user's behalf.
+    panelScripts.push([ESC]);
+    const dismissed = await registeredTool.execute(
+      "call-2",
+      { task: "[ask] dismissed" },
+      undefined,
+      undefined,
+      ctx,
+    );
+    assert.ok(dismissed.content[0].text.endsWith(QUESTIONS_DISMISSED_NOTE));
+    assert.ok(
+      !dismissed.details.responseText.includes(QUESTIONS_DISMISSED_NOTE),
+    );
+
+    // Without a UI the questions are left for Pi's model; no dismissal note.
+    const headless = await registeredTool.execute(
+      "call-3",
+      { task: "[ask] headless" },
+      undefined,
+      undefined,
+      { ...ctx, hasUI: false, mode: "json" },
+    );
+    assert.ok(!headless.content[0].text.includes(QUESTIONS_DISMISSED_NOTE));
+  } finally {
+    await handlers.get("session_shutdown")?.(
+      { type: "session_shutdown", reason: "quit" },
+      ctx,
+    );
+  }
+});
+
+test("answer prompts round-trip through parseQuestionAnswers and render as a numbered list", () => {
+  const prompt = formatQuestionAnswers([
+    { question: "How should users sign in?", answer: "Email + password" },
+    { question: "Anything else?", answer: "Line one\nLine two" },
+  ]);
+  // Multi-line typed answers stay indented under "Answer:" for agy.
+  assert.equal(
+    prompt,
+    "Answers to your questions:\n1. How should users sign in?\n   Answer: Email + password\n2. Anything else?\n   Answer: Line one\n           Line two",
+  );
+  assert.deepEqual(parseQuestionAnswers(prompt), {
+    answers: [
+      { question: "How should users sign in?", answer: "Email + password" },
+      { question: "Anything else?", answer: "Line one\nLine two" },
+    ],
+  });
+  assert.equal(parseQuestionAnswers("Review src/auth.ts"), undefined);
+
+  assert.deepEqual(formatTaskLines(prompt, { maxLength: 110 }), [
+    "▸ Your answers",
+    "  1. How should users sign in? → Email + password",
+    "  2. Anything else? → Line one Line two",
+  ]);
+  assert.deepEqual(
+    formatTaskLines(`${prompt}\n\n${AGY_FINISHED_NOTE}`, { maxItems: 1 }),
+    [
+      "▸ Your answers",
+      "  1. How should users sign in? → Email + password",
+      "  … 1 more",
+      "  (Finished questions early)",
+    ],
+  );
+  assert.deepEqual(
+    formatTaskLines("Review src/auth.ts   now", { maxLength: 110 }),
+    ["▸ Review src/auth.ts now"],
+  );
 });

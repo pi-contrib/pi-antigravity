@@ -31,18 +31,22 @@ import {
   type TUI,
   truncateToWidth,
 } from "@earendil-works/pi-tui";
+import { askQuestions, splitRecommended } from "@pi-contrib/pi-tui";
 import { Type } from "typebox";
 import {
   AgyAcpError,
   AgyAcpSession,
   type AgyAcpSessionOptions,
+  type AgyQuestion,
   type DelegationActivity,
   type DelegationResult,
   formatPermissionDetails,
+  formatQuestionAnswers,
   formatStopReason,
   type PermissionDecision,
   type PermissionOption,
   type PermissionRequest,
+  parseQuestionAnswers,
   redactSecrets,
 } from "./acp-client.ts";
 
@@ -132,6 +136,40 @@ function formatCompactLine(text: string, maxLength = 100): string {
   return oneLine.length > maxLength
     ? `${oneLine.slice(0, Math.max(0, maxLength - 3))}...`
     : oneLine;
+}
+
+/**
+ * Lines for the "▸ task" row of the live panel and result card. A follow-up
+ * built from question answers renders as a numbered list instead of one
+ * compacted line; other tasks stay a single line. `maxLength` compacts each
+ * line (omit it to show everything in full); `maxItems` caps the list.
+ */
+export function formatTaskLines(
+  task: string,
+  options: { maxLength?: number; maxItems?: number } = {},
+): string[] {
+  const { maxLength, maxItems } = options;
+  const compact = (text: string) =>
+    maxLength === undefined ? text : formatCompactLine(text, maxLength);
+  const parsed = parseQuestionAnswers(task);
+  if (!parsed) return [`▸ ${compact(task)}`];
+  const shown =
+    maxItems === undefined ? parsed.answers : parsed.answers.slice(0, maxItems);
+  const lines = [
+    "▸ Your answers",
+    ...shown.map(
+      ({ question, answer }, index) =>
+        `  ${compact(`${index + 1}. ${question} → ${answer}`)}`,
+    ),
+  ];
+  const hidden = parsed.answers.length - shown.length;
+  if (hidden > 0) lines.push(`  … ${hidden} more`);
+  if (parsed.note) {
+    lines.push(
+      `  ${compact(parsed.note === AGY_FINISHED_NOTE ? "(Finished questions early)" : parsed.note)}`,
+    );
+  }
+  return lines;
 }
 
 /** Build a safe, size-bounded string for Pi's LLM context. */
@@ -523,7 +561,12 @@ class AgyLivePanel implements Component {
     const lines: string[] = [
       ...this.topBorder.render(width),
       ` ${truncateToWidth(headerParts.join(this.theme.fg("dim", " · ")), innerWidth)}`,
-      ` ${truncateToWidth(this.theme.fg("dim", `▸ ${formatCompactLine(this.task, innerWidth)}`), innerWidth)}`,
+      ...formatTaskLines(this.task, {
+        maxLength: innerWidth,
+        maxItems: LIVE_ACTIVITY_LINES,
+      }).map(
+        (line) => ` ${truncateToWidth(this.theme.fg("dim", line), innerWidth)}`,
+      ),
     ];
 
     const recentSteps = this.activity.activities.slice(-LIVE_ACTIVITY_LINES);
@@ -857,6 +900,87 @@ async function handlePermissionPrompt(
     : { outcome: "cancelled" };
 }
 
+export const QUESTIONS_DISMISSED_NOTE =
+  "[The user dismissed Antigravity's questions. Do not answer them on the user's behalf; ask the user how to proceed.]";
+
+/**
+ * Ask agy's structured questions through the shared pi-contrib question panel
+ * (plain dialogs in UIs without custom components) and format the answers as
+ * the follow-up prompt. Returns undefined when there is no UI or the user
+ * dismisses the questions, which ends the question loop.
+ */
+export async function collectQuestionAnswers(
+  questions: AgyQuestion[],
+  ctx: DelegationContext,
+  signal: AbortSignal | undefined,
+): Promise<QuestionRound | undefined> {
+  const answers = await askQuestions(
+    ctx,
+    questions.map((item) => ({
+      id: item.id,
+      question: item.question,
+      multiSelect: item.multiSelect,
+      options: item.options.map((option) => splitRecommended(option)),
+    })),
+    {
+      agentName: "Antigravity",
+      signal,
+      // The shared panel is agent-agnostic; agy's wording lives here.
+      skipAnswer: AGY_SKIP_ANSWER,
+      finishLabel: "Finish questions",
+      finishAnswer: AGY_SKIP_ANSWER,
+    },
+  );
+  if (!answers) return undefined;
+  const byId = new Map(questions.map((item) => [item.id, item.question]));
+  const finished = answers.some((answer) => answer.kind === "finish");
+  const prompt = formatQuestionAnswers(
+    answers.map(({ id, answer }) => ({
+      question: byId.get(id) ?? id,
+      answer,
+    })),
+  );
+  return {
+    prompt: finished ? `${prompt}\n\n${AGY_FINISHED_NOTE}` : prompt,
+    finished,
+  };
+}
+
+/** One answered round: the follow-up prompt, and whether the user finished. */
+export type QuestionRound = { prompt: string; finished: boolean };
+
+const AGY_SKIP_ANSWER = "No preference, use your recommendation.";
+
+export const AGY_FINISHED_NOTE =
+  "The user finished the questions early. Do not ask any more questions; proceed using your recommendations for anything left unanswered.";
+
+/** Combine question/answer rounds into one result for the `agy` tool. */
+export function mergeRounds(
+  rounds: DelegationResult[],
+  answers: string[],
+): DelegationResult {
+  const last = rounds[rounds.length - 1];
+  if (!last) throw new AgyAcpError("Antigravity returned no result.");
+  if (rounds.length === 1) return last;
+  return {
+    ...last,
+    text: rounds
+      .flatMap((round, index) => [
+        round.text,
+        answers[index]
+          ? answers[index].replace(
+              "Answers to your questions:",
+              "User answered:",
+            )
+          : "",
+      ])
+      .filter(Boolean)
+      .join("\n\n---\n\n"),
+    activities: rounds.flatMap((round) => round.activities),
+    durationMs: rounds.reduce((total, round) => total + round.durationMs, 0),
+  };
+}
+
 function renderMessageCard(
   details: AgyDelegationDetails,
   expanded: boolean,
@@ -890,10 +1014,11 @@ function renderMessageCard(
   );
   box.addChild(new Text(headerParts.join(theme.fg("dim", " · ")), 0, 0));
 
-  const taskText = expanded
-    ? details.task
-    : formatCompactLine(details.task, 110);
-  box.addChild(new Text(theme.fg("dim", `▸ ${taskText}`), 0, 0));
+  const taskLines = formatTaskLines(
+    details.task,
+    expanded ? {} : { maxLength: 110 },
+  );
+  box.addChild(new Text(theme.fg("dim", taskLines.join("\n")), 0, 0));
 
   const contextLine = expanded ? formatContextLine(details) : undefined;
   if (contextLine) {
@@ -1226,15 +1351,20 @@ export function createAgyExtension(sessionOptions: AgyAcpSessionOptions = {}) {
             await manager.reset();
           }
           const session = await manager.getOrCreate(ctx.cwd);
+          const rounds: DelegationResult[] = [];
+          const answerPrompts: string[] = [];
+          let dismissedQuestions = false;
+          let finishedAsking = false;
           const preamble = preparePiContext(
             session,
             ctx,
             params.context ?? shareContext,
           );
-          const result = await session.runTurn(
-            withPiContext(params.task, preamble),
-            {
-              model: params.model,
+          let prompt = withPiContext(params.task, preamble);
+          let model = params.model;
+          for (;;) {
+            const round = await session.runTurn(prompt, {
+              model,
               signal: effectiveSignal,
               onPermission: (request) =>
                 handlePermissionPrompt(request, ctx, effectiveSignal, readOnly),
@@ -1259,15 +1389,37 @@ export function createAgyExtension(sessionOptions: AgyAcpSessionOptions = {}) {
                   },
                 });
               },
-            },
-          );
+            });
+            if (rounds.length === 0) markPiContextShared(session, preamble);
+            rounds.push(round);
+            model = undefined;
+            // After "Finish questions", don't reopen the panel if agy asks anyway.
+            if (finishedAsking) break;
+            const answers = await collectQuestionAnswers(
+              round.questions,
+              ctx,
+              effectiveSignal,
+            );
+            if (!answers) {
+              // With a UI, no answers means the user dismissed the questions;
+              // without one, Pi's model is expected to answer them itself.
+              dismissedQuestions = round.questions.length > 0 && ctx.hasUI;
+              break;
+            }
+            answerPrompts.push(answers.prompt);
+            prompt = answers.prompt;
+            finishedAsking = answers.finished;
+          }
 
-          markPiContextShared(session, preamble);
+          const result = mergeRounds(rounds, answerPrompts);
           const responseText =
             result.text ||
             `(Antigravity: ${formatStopReason(result.stopReason)}.)`;
+          const llmText = dismissedQuestions
+            ? `${responseText}\n\n${QUESTIONS_DISMISSED_NOTE}`
+            : responseText;
           return {
-            content: [{ type: "text", text: truncateForLlm(responseText) }],
+            content: [{ type: "text", text: truncateForLlm(llmText) }],
             details: {
               delegated: true,
               task: params.task,
@@ -1312,6 +1464,28 @@ export function createAgyExtension(sessionOptions: AgyAcpSessionOptions = {}) {
       readOnly: boolean,
       ctx: ExtensionCommandContext,
     ): Promise<void> => {
+      let prompt = task;
+      let finishedAsking = false;
+      for (;;) {
+        const result = await runSlashTurn(prompt, readOnly, ctx);
+        // After "Finish questions", don't reopen the panel if agy asks anyway.
+        if (!result || ctx.mode !== "tui" || finishedAsking) return;
+        const answers = await collectQuestionAnswers(
+          result.questions,
+          ctx,
+          ctx.signal,
+        );
+        if (!answers) return;
+        prompt = answers.prompt;
+        finishedAsking = answers.finished;
+      }
+    };
+
+    const runSlashTurn = async (
+      task: string,
+      readOnly: boolean,
+      ctx: ExtensionCommandContext,
+    ): Promise<DelegationResult | undefined> => {
       const session = await manager.getOrCreate(ctx.cwd);
       const preamble = preparePiContext(session, ctx, shareContext);
       const prompt = withPiContext(task, preamble);
@@ -1350,7 +1524,7 @@ export function createAgyExtension(sessionOptions: AgyAcpSessionOptions = {}) {
 
         if (!outcome) {
           ctx.ui.notify("Antigravity delegation cancelled.", "info");
-          return;
+          return undefined;
         }
         if (!outcome.ok) {
           throw outcome.error;
@@ -1384,7 +1558,7 @@ export function createAgyExtension(sessionOptions: AgyAcpSessionOptions = {}) {
         }
         console.log("");
         console.log(responseText);
-        return;
+        return result;
       }
 
       pi.sendMessage<AgyDelegationDetails>(
@@ -1407,6 +1581,7 @@ export function createAgyExtension(sessionOptions: AgyAcpSessionOptions = {}) {
         },
         { triggerTurn: false },
       );
+      return result;
     };
 
     const showSettings = async (

@@ -59,7 +59,15 @@ test("the package ships the delegation client and GitHub Packages publish config
   assert.equal(manifest.name, "@pi-contrib/pi-antigravity");
   assert.equal(manifest.publishConfig?.registry, "https://npm.pkg.github.com");
   assert.deepEqual(manifest.pi.extensions, ["./src/index.ts"]);
-  assert.equal(manifest.dependencies, undefined);
+  // The only runtime dependency is the shared pi-contrib TUI package, pinned
+  // to a git ref so `pi install git:...` needs no registry login.
+  assert.deepEqual(Object.keys(manifest.dependencies ?? {}), [
+    "@pi-contrib/pi-tui",
+  ]);
+  assert.match(
+    manifest.dependencies["@pi-contrib/pi-tui"],
+    /^github:pi-contrib\/pi-tui#\S+$/,
+  );
 
   const npm = process.env.npm_execpath;
   assert.ok(npm, "Run package tests via npm test");

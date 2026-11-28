@@ -101,7 +101,111 @@ export type DelegationResult = {
   modelId?: string;
   activities: string[];
   durationMs: number;
+  /** Structured questions agy asked via its `ask_question` tool this turn. */
+  questions: AgyQuestion[];
 };
+
+export type AgyQuestion = {
+  id: string;
+  question: string;
+  options: string[];
+  multiSelect: boolean;
+};
+
+/**
+ * Appended to agy's system prompt so it asks through `ask_question` (which
+ * Pi shows in its question panel) instead of writing questions as prose.
+ * Without it agy only uses the tool for commands like /grill.
+ */
+export const AGY_QUESTION_INSTRUCTIONS =
+  "When you need information, preferences, or decisions from the user, ask with the ask_question tool instead of writing the questions in your reply. Offer 2-4 options per question when sensible, recommended option first.";
+
+/** Whether agy's `initialize` result advertises `_meta.antigravity.systemPrompt.append`. */
+export function supportsSystemPromptAppend(initializeResult: unknown): boolean {
+  const meta = (
+    initializeResult as
+      | {
+          agentCapabilities?: {
+            _meta?: { antigravity?: { systemPrompt?: { append?: unknown } } };
+          };
+        }
+      | undefined
+  )?.agentCapabilities?._meta?.antigravity?.systemPrompt;
+  return meta?.append === true;
+}
+
+/** Parse the `questions` payload of an agy `ask_question` tool call. */
+export function parseAskQuestions(
+  toolCallId: string,
+  payload: unknown,
+): AgyQuestion[] {
+  if (!Array.isArray(payload)) return [];
+  const questions: AgyQuestion[] = [];
+  payload.forEach((entry, index) => {
+    if (!entry || typeof entry !== "object") return;
+    const record = entry as Record<string, unknown>;
+    if (typeof record.question !== "string" || !record.question.trim()) return;
+    const options = Array.isArray(record.options)
+      ? record.options
+          .filter((option): option is string => typeof option === "string")
+          .map((option) => sanitizeExcerpt(option, 300))
+          .filter(Boolean)
+      : [];
+    questions.push({
+      id: `${toolCallId}:${index}`,
+      question: sanitizeExcerpt(record.question, 500),
+      options,
+      multiSelect:
+        record.is_multi_select === true || record.multiSelect === true,
+    });
+  });
+  return questions;
+}
+
+/** Format the user's answers as the follow-up prompt sent back to agy. */
+export function formatQuestionAnswers(
+  answers: Array<{ question: string; answer: string }>,
+): string {
+  const lines = [ANSWERS_HEADING];
+  answers.forEach(({ question, answer }, index) => {
+    lines.push(`${index + 1}. ${question}`);
+    // Typed answers may span lines; indent continuations under "Answer:".
+    lines.push(`   Answer: ${answer.replace(/\r?\n/g, "\n           ")}`);
+  });
+  return lines.join("\n");
+}
+
+const ANSWERS_HEADING = "Answers to your questions:";
+
+/**
+ * Parse a prompt built by {@link formatQuestionAnswers} (optionally followed by
+ * a blank line and a note) back into question/answer pairs, for display.
+ * Returns undefined for any other task text.
+ */
+export function parseQuestionAnswers(
+  task: string,
+):
+  | { answers: Array<{ question: string; answer: string }>; note?: string }
+  | undefined {
+  if (!task.startsWith(`${ANSWERS_HEADING}\n`)) return undefined;
+  const [body = "", ...rest] = task
+    .slice(ANSWERS_HEADING.length + 1)
+    .split("\n\n");
+  const answers: Array<{ question: string; answer: string }> = [];
+  for (const line of body.split("\n")) {
+    const question = /^\d+\. (.*)$/.exec(line);
+    const answer = /^ {3}Answer: (.*)$/.exec(line);
+    const last = answers[answers.length - 1];
+    if (question) answers.push({ question: question[1] ?? "", answer: "" });
+    else if (answer && last) last.answer = answer[1] ?? "";
+    else if (last && line.startsWith("           ")) {
+      last.answer += `\n${line.slice(11)}`;
+    } else return undefined;
+  }
+  if (answers.length === 0) return undefined;
+  const note = rest.join("\n\n").trim();
+  return note ? { answers, note } : { answers };
+}
 
 export type ActivityHandler = (activity: DelegationActivity) => void;
 
@@ -304,6 +408,13 @@ export class AgyAcpSession {
   private activities: string[] = [];
   private readonly toolLabels = new Map<string, string>();
   private readonly finalizedTools = new Set<string>();
+  private readonly questions = new Map<string, AgyQuestion[]>();
+  /**
+   * ask_question calls already returned to the caller. agy replays the previous
+   * round's call (same toolCallId) when it receives the answers, so it must not
+   * be surfaced again. Kept for the life of the ACP session.
+   */
+  private readonly answeredQuestionCalls = new Set<string>();
   private thoughtStartedAt: number | undefined;
   private permissionDepth = 0;
 
@@ -389,7 +500,19 @@ export class AgyAcpSession {
 
       const created = await this.request(
         "session/new",
-        { cwd: this.cwd, mcpServers: [] },
+        {
+          cwd: this.cwd,
+          mcpServers: [],
+          ...(supportsSystemPromptAppend(initialized.result)
+            ? {
+                _meta: {
+                  antigravity: {
+                    systemPrompt: { append: AGY_QUESTION_INSTRUCTIONS },
+                  },
+                },
+              }
+            : {}),
+        },
         this.startupTimeoutMs,
       );
       if (created.error) throw this.remoteError(created.error);
@@ -478,6 +601,7 @@ export class AgyAcpSession {
     this.activities = [];
     this.toolLabels.clear();
     this.finalizedTools.clear();
+    this.questions.clear();
     this.thoughtStartedAt = undefined;
     this.permissionDepth = 0;
 
@@ -532,6 +656,9 @@ export class AgyAcpSession {
       }
 
       this.emit("finished", formatStopReason(stopReason));
+      for (const callId of this.questions.keys()) {
+        this.answeredQuestionCalls.add(callId);
+      }
       const text = this.outputTruncated
         ? `${this.output.trim()}\n\n[Antigravity response truncated at ${MAX_OUTPUT_CHARS} characters]`
         : this.output.trim();
@@ -542,6 +669,7 @@ export class AgyAcpSession {
         modelId: this.selectedModelId,
         activities: [...this.activities],
         durationMs: Date.now() - startedAt,
+        questions: [...this.questions.values()].flat(),
       };
     } catch (error) {
       if (cancelGraceTimer !== undefined) {
@@ -579,6 +707,7 @@ export class AgyAcpSession {
     this.child = undefined;
     this.exitPromise = undefined;
     this.sessionId = undefined;
+    this.answeredQuestionCalls.clear();
     this.lines?.close();
     this.lines = undefined;
 
@@ -755,11 +884,27 @@ export class AgyAcpSession {
           name?: string;
           kind?: string;
           status?: string;
+          args?: { questions?: unknown };
+          rawInput?: { questions?: unknown };
         };
-        const label = sanitizeExcerpt(
-          tool.title ?? tool.name ?? tool.kind ?? "agent tool",
-          88,
-        );
+        const isQuestion = tool.name === "ask_question";
+        if (
+          isQuestion &&
+          tool.toolCallId &&
+          !this.answeredQuestionCalls.has(tool.toolCallId)
+        ) {
+          const parsed = parseAskQuestions(
+            tool.toolCallId,
+            tool.args?.questions ?? tool.rawInput?.questions,
+          );
+          if (parsed.length > 0) this.questions.set(tool.toolCallId, parsed);
+        }
+        const label = isQuestion
+          ? "Asking questions"
+          : sanitizeExcerpt(
+              tool.title ?? tool.name ?? tool.kind ?? "agent tool",
+              88,
+            );
         if (tool.toolCallId && !this.toolLabels.has(tool.toolCallId)) {
           this.toolLabels.set(tool.toolCallId, label);
         }
