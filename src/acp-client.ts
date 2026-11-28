@@ -101,7 +101,56 @@ export type DelegationResult = {
   modelId?: string;
   activities: string[];
   durationMs: number;
+  /** Structured questions agy asked via its `ask_question` tool this turn. */
+  questions: AgyQuestion[];
 };
+
+export type AgyQuestion = {
+  id: string;
+  question: string;
+  options: string[];
+  multiSelect: boolean;
+};
+
+/** Parse the `questions` payload of an agy `ask_question` tool call. */
+export function parseAskQuestions(
+  toolCallId: string,
+  payload: unknown,
+): AgyQuestion[] {
+  if (!Array.isArray(payload)) return [];
+  const questions: AgyQuestion[] = [];
+  payload.forEach((entry, index) => {
+    if (!entry || typeof entry !== "object") return;
+    const record = entry as Record<string, unknown>;
+    if (typeof record.question !== "string" || !record.question.trim()) return;
+    const options = Array.isArray(record.options)
+      ? record.options
+          .filter((option): option is string => typeof option === "string")
+          .map((option) => sanitizeExcerpt(option, 300))
+          .filter(Boolean)
+      : [];
+    questions.push({
+      id: `${toolCallId}:${index}`,
+      question: sanitizeExcerpt(record.question, 500),
+      options,
+      multiSelect:
+        record.is_multi_select === true || record.multiSelect === true,
+    });
+  });
+  return questions;
+}
+
+/** Format the user's answers as the follow-up prompt sent back to agy. */
+export function formatQuestionAnswers(
+  answers: Array<{ question: string; answer: string }>,
+): string {
+  const lines = ["Answers to your questions:"];
+  answers.forEach(({ question, answer }, index) => {
+    lines.push(`${index + 1}. ${question}`);
+    lines.push(`   Answer: ${answer}`);
+  });
+  return lines.join("\n");
+}
 
 export type ActivityHandler = (activity: DelegationActivity) => void;
 
@@ -304,6 +353,13 @@ export class AgyAcpSession {
   private activities: string[] = [];
   private readonly toolLabels = new Map<string, string>();
   private readonly finalizedTools = new Set<string>();
+  private readonly questions = new Map<string, AgyQuestion[]>();
+  /**
+   * ask_question calls already returned to the caller. agy replays the previous
+   * round's call (same toolCallId) when it receives the answers, so it must not
+   * be surfaced again. Kept for the life of the ACP session.
+   */
+  private readonly answeredQuestionCalls = new Set<string>();
   private thoughtStartedAt: number | undefined;
   private permissionDepth = 0;
 
@@ -478,6 +534,7 @@ export class AgyAcpSession {
     this.activities = [];
     this.toolLabels.clear();
     this.finalizedTools.clear();
+    this.questions.clear();
     this.thoughtStartedAt = undefined;
     this.permissionDepth = 0;
 
@@ -532,6 +589,9 @@ export class AgyAcpSession {
       }
 
       this.emit("finished", formatStopReason(stopReason));
+      for (const callId of this.questions.keys()) {
+        this.answeredQuestionCalls.add(callId);
+      }
       const text = this.outputTruncated
         ? `${this.output.trim()}\n\n[Antigravity response truncated at ${MAX_OUTPUT_CHARS} characters]`
         : this.output.trim();
@@ -542,6 +602,7 @@ export class AgyAcpSession {
         modelId: this.selectedModelId,
         activities: [...this.activities],
         durationMs: Date.now() - startedAt,
+        questions: [...this.questions.values()].flat(),
       };
     } catch (error) {
       if (cancelGraceTimer !== undefined) {
@@ -579,6 +640,7 @@ export class AgyAcpSession {
     this.child = undefined;
     this.exitPromise = undefined;
     this.sessionId = undefined;
+    this.answeredQuestionCalls.clear();
     this.lines?.close();
     this.lines = undefined;
 
@@ -755,11 +817,27 @@ export class AgyAcpSession {
           name?: string;
           kind?: string;
           status?: string;
+          args?: { questions?: unknown };
+          rawInput?: { questions?: unknown };
         };
-        const label = sanitizeExcerpt(
-          tool.title ?? tool.name ?? tool.kind ?? "agent tool",
-          88,
-        );
+        const isQuestion = tool.name === "ask_question";
+        if (
+          isQuestion &&
+          tool.toolCallId &&
+          !this.answeredQuestionCalls.has(tool.toolCallId)
+        ) {
+          const parsed = parseAskQuestions(
+            tool.toolCallId,
+            tool.args?.questions ?? tool.rawInput?.questions,
+          );
+          if (parsed.length > 0) this.questions.set(tool.toolCallId, parsed);
+        }
+        const label = isQuestion
+          ? "Asking questions"
+          : sanitizeExcerpt(
+              tool.title ?? tool.name ?? tool.kind ?? "agent tool",
+              88,
+            );
         if (tool.toolCallId && !this.toolLabels.has(tool.toolCallId)) {
           this.toolLabels.set(tool.toolCallId, label);
         }

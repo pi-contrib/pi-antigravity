@@ -5,6 +5,7 @@ let turnCount = 0;
 let nextRequestId = 1000;
 let activePromptId = null;
 let activeSlowTimer = null;
+let lastAskCall = null;
 const pendingPermissionResolvers = new Map();
 
 const availableModels = [
@@ -84,6 +85,67 @@ async function handlePrompt(id, params) {
       },
     },
   });
+
+  // Real agy replays the previous round's ask_question call (same toolCallId)
+  // when it receives the answers; clients must not ask those questions again.
+  if (text.startsWith("Answers to your questions:") && lastAskCall) {
+    send({
+      jsonrpc: "2.0",
+      method: "session/update",
+      params: {
+        sessionId,
+        update: {
+          sessionUpdate: "tool_call_update",
+          toolCallId: lastAskCall.toolCallId,
+          name: "ask_question",
+          kind: "other",
+          status: "completed",
+          args: lastAskCall.args,
+          rawInput: lastAskCall.args,
+        },
+      },
+    });
+  }
+
+  if (text.includes("[ask]")) {
+    const args = {
+      questions: [
+        {
+          question: "Who should be able to get an account?",
+          options: ["(Recommended) Open self-signup", "Invite-only"],
+          is_multi_select: false,
+        },
+        {
+          question: "Which sign-in methods?",
+          options: ["(Recommended) OAuth", "Email + password", "Magic link"],
+          is_multi_select: true,
+        },
+      ],
+    };
+    lastAskCall = { toolCallId: `ask-${turnCount}`, args };
+    // agy sends the payload on both the call and its update; clients must dedupe.
+    for (const [sessionUpdate, status] of [
+      ["tool_call", "in_progress"],
+      ["tool_call_update", "completed"],
+    ]) {
+      send({
+        jsonrpc: "2.0",
+        method: "session/update",
+        params: {
+          sessionId,
+          update: {
+            sessionUpdate,
+            toolCallId: `ask-${turnCount}`,
+            name: "ask_question",
+            kind: "other",
+            status,
+            args,
+            rawInput: args,
+          },
+        },
+      });
+    }
+  }
 
   let permissionSummary = "";
   if (text.includes("[need-permission]")) {
