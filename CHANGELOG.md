@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.1.1](https://github.com/pi-contrib/pi-antigravity/compare/v0.1.0...v0.1.1) (2026-11-28)
+
+
+### Bug Fixes
+
+* drop deleted docs from package manifest and ship test ([5301054](https://github.com/pi-contrib/pi-antigravity/commit/5301054258a9299bda664e9c05980236d9a108ce))
+
 ## [0.1.0]
 
 - Add `/agy` slash command and sequential `agy` delegation tool backed by the official ACP server (`agy acp`).
