@@ -52,7 +52,7 @@ test("the extension registers explicit delegation interfaces and lifecycle hooks
   );
 });
 
-test("the package ships the delegation client, documentation, and GitHub Packages publish config", () => {
+test("the package ships the delegation client and GitHub Packages publish config", () => {
   const manifest = JSON.parse(
     readFileSync(new URL("package.json", root), "utf8"),
   );
@@ -77,8 +77,6 @@ test("the package ships the delegation client, documentation, and GitHub Package
     "CHANGELOG.md",
     "LICENSE",
     "README.md",
-    "docs/issue-1-evaluation.md",
-    "docs/spec.md",
     "package.json",
     "src/acp-client.ts",
     "src/index.ts",

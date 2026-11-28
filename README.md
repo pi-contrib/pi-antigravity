@@ -15,7 +15,7 @@ Pi Antigravity connects Pi to your signed-in `agy` CLI over the official ACP v1 
 - **`agy` tool** — Lets Pi's active model delegate to Antigravity sequentially when you explicitly ask it to (e.g., *"Ask Antigravity to review `src/auth.ts`"*), with `Ctrl+O` expanding the full step log and Markdown output.
 - **Warm ACP session** — Reuses a lazy, session-scoped `agy acp` process across follow-up turns in the same Pi session, and resets automatically on `/new`, `/fork`, `/resume`, `/reload`, `/tree` branch switches, or exit.
 
-> **Scope note:** Pi Antigravity is an explicit co-agent delegation extension, not a native `/model` provider. Antigravity retains its own agent loop and tools over ACP. See the [Issue #1 evaluation](docs/issue-1-evaluation.md) and [UX & Architecture Spec](docs/spec.md).
+> **Scope note:** Pi Antigravity is an explicit co-agent delegation extension, not a native `/model` provider. Antigravity retains its own agent loop and tools over ACP.
 
 ## Requirements
 

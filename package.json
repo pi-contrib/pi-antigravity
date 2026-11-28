@@ -18,9 +18,7 @@
   "files": [
     "src/index.ts",
     "src/acp-client.ts",
-    "CHANGELOG.md",
-    "docs/issue-1-evaluation.md",
-    "docs/spec.md"
+    "CHANGELOG.md"
   ],
   "pi": {
     "extensions": [
