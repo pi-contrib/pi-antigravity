@@ -46,6 +46,6 @@
     "typescript": "5.9.3"
   },
   "dependencies": {
-    "@pi-contrib/pi-tui": "github:pi-contrib/pi-tui#ae3a2019e4980e38595313ad4a6bed02fc7cacee"
+    "@pi-contrib/pi-tui": "github:pi-contrib/pi-tui#v0.1.0"
   }
 }
