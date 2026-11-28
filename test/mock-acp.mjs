@@ -6,6 +6,7 @@ let nextRequestId = 1000;
 let activePromptId = null;
 let activeSlowTimer = null;
 let lastAskCall = null;
+let systemPromptAppend;
 const pendingPermissionResolvers = new Map();
 
 const availableModels = [
@@ -188,7 +189,10 @@ async function handlePrompt(id, params) {
     }
   }
 
-  const reply = `Turn ${turnCount} on ${sessionId} (${currentModel})${permissionSummary}: ${text}`;
+  const appended = text.includes("[sysprompt]")
+    ? ` systemPromptAppend=${systemPromptAppend ?? "none"}`
+    : "";
+  const reply = `Turn ${turnCount} on ${sessionId} (${currentModel})${permissionSummary}${appended}: ${text}`;
   const mid = Math.ceil(reply.length / 2);
   for (const chunk of [reply.slice(0, mid), reply.slice(mid)]) {
     send({
@@ -232,12 +236,20 @@ rl.on("line", (line) => {
     send({
       jsonrpc: "2.0",
       id: msg.id,
-      result: { protocolVersion: 1, authRequired: false },
+      result: {
+        protocolVersion: 1,
+        authRequired: false,
+        // Real agy advertises system prompt appends under _meta.
+        agentCapabilities: {
+          _meta: { antigravity: { systemPrompt: { append: true } } },
+        },
+      },
     });
     return;
   }
 
   if (msg.method === "session/new") {
+    systemPromptAppend = msg.params?._meta?.antigravity?.systemPrompt?.append;
     send({
       jsonrpc: "2.0",
       id: msg.id,

@@ -46,6 +46,7 @@ import {
   type PermissionDecision,
   type PermissionOption,
   type PermissionRequest,
+  parseQuestionAnswers,
   redactSecrets,
 } from "./acp-client.ts";
 
@@ -135,6 +136,40 @@ function formatCompactLine(text: string, maxLength = 100): string {
   return oneLine.length > maxLength
     ? `${oneLine.slice(0, Math.max(0, maxLength - 3))}...`
     : oneLine;
+}
+
+/**
+ * Lines for the "▸ task" row of the live panel and result card. A follow-up
+ * built from question answers renders as a numbered list instead of one
+ * compacted line; other tasks stay a single line. `maxLength` compacts each
+ * line (omit it to show everything in full); `maxItems` caps the list.
+ */
+export function formatTaskLines(
+  task: string,
+  options: { maxLength?: number; maxItems?: number } = {},
+): string[] {
+  const { maxLength, maxItems } = options;
+  const compact = (text: string) =>
+    maxLength === undefined ? text : formatCompactLine(text, maxLength);
+  const parsed = parseQuestionAnswers(task);
+  if (!parsed) return [`▸ ${compact(task)}`];
+  const shown =
+    maxItems === undefined ? parsed.answers : parsed.answers.slice(0, maxItems);
+  const lines = [
+    "▸ Your answers",
+    ...shown.map(
+      ({ question, answer }, index) =>
+        `  ${compact(`${index + 1}. ${question} → ${answer}`)}`,
+    ),
+  ];
+  const hidden = parsed.answers.length - shown.length;
+  if (hidden > 0) lines.push(`  … ${hidden} more`);
+  if (parsed.note) {
+    lines.push(
+      `  ${compact(parsed.note === AGY_FINISHED_NOTE ? "(Finished questions early)" : parsed.note)}`,
+    );
+  }
+  return lines;
 }
 
 /** Build a safe, size-bounded string for Pi's LLM context. */
@@ -526,7 +561,12 @@ class AgyLivePanel implements Component {
     const lines: string[] = [
       ...this.topBorder.render(width),
       ` ${truncateToWidth(headerParts.join(this.theme.fg("dim", " · ")), innerWidth)}`,
-      ` ${truncateToWidth(this.theme.fg("dim", `▸ ${formatCompactLine(this.task, innerWidth)}`), innerWidth)}`,
+      ...formatTaskLines(this.task, {
+        maxLength: innerWidth,
+        maxItems: LIVE_ACTIVITY_LINES,
+      }).map(
+        (line) => ` ${truncateToWidth(this.theme.fg("dim", line), innerWidth)}`,
+      ),
     ];
 
     const recentSteps = this.activity.activities.slice(-LIVE_ACTIVITY_LINES);
@@ -974,10 +1014,11 @@ function renderMessageCard(
   );
   box.addChild(new Text(headerParts.join(theme.fg("dim", " · ")), 0, 0));
 
-  const taskText = expanded
-    ? details.task
-    : formatCompactLine(details.task, 110);
-  box.addChild(new Text(theme.fg("dim", `▸ ${taskText}`), 0, 0));
+  const taskLines = formatTaskLines(
+    details.task,
+    expanded ? {} : { maxLength: 110 },
+  );
+  box.addChild(new Text(theme.fg("dim", taskLines.join("\n")), 0, 0));
 
   const contextLine = expanded ? formatContextLine(details) : undefined;
   if (contextLine) {

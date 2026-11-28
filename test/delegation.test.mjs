@@ -3,12 +3,15 @@ import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { QuestionPanel } from "@pi-contrib/pi-tui";
 import {
+  AGY_QUESTION_INSTRUCTIONS,
   AgyAcpError,
   AgyAcpSession,
   formatPermissionDetails,
   formatQuestionAnswers,
   parseAskQuestions,
+  parseQuestionAnswers,
   redactSecrets,
+  supportsSystemPromptAppend,
 } from "../src/acp-client.ts";
 import {
   AGY_FINISHED_NOTE,
@@ -18,6 +21,7 @@ import {
   CUSTOM_MESSAGE_TYPE,
   collectQuestionAnswers,
   createAgyExtension,
+  formatTaskLines,
   QUESTIONS_DISMISSED_NOTE,
   truncateForLlm,
   withPiContext,
@@ -688,6 +692,33 @@ test("collectQuestionAnswers maps agy questions onto the shared panel's dialog f
   );
 });
 
+test("AgyAcpSession tells agy to ask through ask_question when it supports system prompt appends", async () => {
+  assert.equal(
+    supportsSystemPromptAppend({
+      agentCapabilities: {
+        _meta: { antigravity: { systemPrompt: { append: true } } },
+      },
+    }),
+    true,
+  );
+  assert.equal(supportsSystemPromptAppend({ agentCapabilities: {} }), false);
+  assert.equal(supportsSystemPromptAppend(undefined), false);
+
+  const session = new AgyAcpSession(process.cwd(), mockSessionOptions);
+  try {
+    const result = await session.runTurn("[sysprompt] hi", {
+      onPermission: async () => ({ outcome: "cancelled" }),
+    });
+    assert.ok(
+      result.text.includes(`systemPromptAppend=${AGY_QUESTION_INSTRUCTIONS}`),
+      result.text,
+    );
+    assert.match(AGY_QUESTION_INSTRUCTIONS, /ask_question tool/);
+  } finally {
+    await session.close();
+  }
+});
+
 test("AgyAcpSession surfaces deduped ask_question payloads", async () => {
   const session = new AgyAcpSession(process.cwd(), mockSessionOptions);
   try {
@@ -862,4 +893,42 @@ test("extension answers agy questions interactively for /agy and the agy tool", 
       ctx,
     );
   }
+});
+
+test("answer prompts round-trip through parseQuestionAnswers and render as a numbered list", () => {
+  const prompt = formatQuestionAnswers([
+    { question: "How should users sign in?", answer: "Email + password" },
+    { question: "Anything else?", answer: "Line one\nLine two" },
+  ]);
+  // Multi-line typed answers stay indented under "Answer:" for agy.
+  assert.equal(
+    prompt,
+    "Answers to your questions:\n1. How should users sign in?\n   Answer: Email + password\n2. Anything else?\n   Answer: Line one\n           Line two",
+  );
+  assert.deepEqual(parseQuestionAnswers(prompt), {
+    answers: [
+      { question: "How should users sign in?", answer: "Email + password" },
+      { question: "Anything else?", answer: "Line one\nLine two" },
+    ],
+  });
+  assert.equal(parseQuestionAnswers("Review src/auth.ts"), undefined);
+
+  assert.deepEqual(formatTaskLines(prompt, { maxLength: 110 }), [
+    "▸ Your answers",
+    "  1. How should users sign in? → Email + password",
+    "  2. Anything else? → Line one Line two",
+  ]);
+  assert.deepEqual(
+    formatTaskLines(`${prompt}\n\n${AGY_FINISHED_NOTE}`, { maxItems: 1 }),
+    [
+      "▸ Your answers",
+      "  1. How should users sign in? → Email + password",
+      "  … 1 more",
+      "  (Finished questions early)",
+    ],
+  );
+  assert.deepEqual(
+    formatTaskLines("Review src/auth.ts   now", { maxLength: 110 }),
+    ["▸ Review src/auth.ts now"],
+  );
 });

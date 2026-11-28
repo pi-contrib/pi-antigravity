@@ -112,6 +112,28 @@ export type AgyQuestion = {
   multiSelect: boolean;
 };
 
+/**
+ * Appended to agy's system prompt so it asks through `ask_question` (which
+ * Pi shows in its question panel) instead of writing questions as prose.
+ * Without it agy only uses the tool for commands like /grill.
+ */
+export const AGY_QUESTION_INSTRUCTIONS =
+  "When you need information, preferences, or decisions from the user, ask with the ask_question tool instead of writing the questions in your reply. Offer 2-4 options per question when sensible, recommended option first.";
+
+/** Whether agy's `initialize` result advertises `_meta.antigravity.systemPrompt.append`. */
+export function supportsSystemPromptAppend(initializeResult: unknown): boolean {
+  const meta = (
+    initializeResult as
+      | {
+          agentCapabilities?: {
+            _meta?: { antigravity?: { systemPrompt?: { append?: unknown } } };
+          };
+        }
+      | undefined
+  )?.agentCapabilities?._meta?.antigravity?.systemPrompt;
+  return meta?.append === true;
+}
+
 /** Parse the `questions` payload of an agy `ask_question` tool call. */
 export function parseAskQuestions(
   toolCallId: string,
@@ -144,12 +166,45 @@ export function parseAskQuestions(
 export function formatQuestionAnswers(
   answers: Array<{ question: string; answer: string }>,
 ): string {
-  const lines = ["Answers to your questions:"];
+  const lines = [ANSWERS_HEADING];
   answers.forEach(({ question, answer }, index) => {
     lines.push(`${index + 1}. ${question}`);
-    lines.push(`   Answer: ${answer}`);
+    // Typed answers may span lines; indent continuations under "Answer:".
+    lines.push(`   Answer: ${answer.replace(/\r?\n/g, "\n           ")}`);
   });
   return lines.join("\n");
+}
+
+const ANSWERS_HEADING = "Answers to your questions:";
+
+/**
+ * Parse a prompt built by {@link formatQuestionAnswers} (optionally followed by
+ * a blank line and a note) back into question/answer pairs, for display.
+ * Returns undefined for any other task text.
+ */
+export function parseQuestionAnswers(
+  task: string,
+):
+  | { answers: Array<{ question: string; answer: string }>; note?: string }
+  | undefined {
+  if (!task.startsWith(`${ANSWERS_HEADING}\n`)) return undefined;
+  const [body = "", ...rest] = task
+    .slice(ANSWERS_HEADING.length + 1)
+    .split("\n\n");
+  const answers: Array<{ question: string; answer: string }> = [];
+  for (const line of body.split("\n")) {
+    const question = /^\d+\. (.*)$/.exec(line);
+    const answer = /^ {3}Answer: (.*)$/.exec(line);
+    const last = answers[answers.length - 1];
+    if (question) answers.push({ question: question[1] ?? "", answer: "" });
+    else if (answer && last) last.answer = answer[1] ?? "";
+    else if (last && line.startsWith("           ")) {
+      last.answer += `\n${line.slice(11)}`;
+    } else return undefined;
+  }
+  if (answers.length === 0) return undefined;
+  const note = rest.join("\n\n").trim();
+  return note ? { answers, note } : { answers };
 }
 
 export type ActivityHandler = (activity: DelegationActivity) => void;
@@ -445,7 +500,19 @@ export class AgyAcpSession {
 
       const created = await this.request(
         "session/new",
-        { cwd: this.cwd, mcpServers: [] },
+        {
+          cwd: this.cwd,
+          mcpServers: [],
+          ...(supportsSystemPromptAppend(initialized.result)
+            ? {
+                _meta: {
+                  antigravity: {
+                    systemPrompt: { append: AGY_QUESTION_INSTRUCTIONS },
+                  },
+                },
+              }
+            : {}),
+        },
         this.startupTimeoutMs,
       );
       if (created.error) throw this.remoteError(created.error);
