@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.3.0](https://github.com/pi-contrib/pi-antigravity/compare/v0.2.0...v0.3.0) (2026-11-28)
+
+
+### Features
+
+* answer agy ask_question prompts from the shared question panel ([#5](https://github.com/pi-contrib/pi-antigravity/issues/5)) ([4427919](https://github.com/pi-contrib/pi-antigravity/commit/44279199c91565899099ecc0aa3d264e2b9cc25b))
+
 ## [0.2.0](https://github.com/pi-contrib/pi-antigravity/compare/v0.1.1...v0.2.0) (2026-11-28)
 
 
