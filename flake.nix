@@ -1,5 +1,5 @@
 {
-  description = "pi-agy — Antigravity CLI (agy) co-agent delegation for Pi";
+  description = "pi-antigravity — Antigravity CLI (agy) co-agent delegation for Pi";
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixpkgs-unstable";
     flake-utils.url = "github:numtide/flake-utils";
@@ -17,7 +17,7 @@
         };
         # Pack check needs no registry access; CI runs tsc, Biome, and tests after npm ci.
         checks.default =
-          pkgs.runCommand "pi-agy-check"
+          pkgs.runCommand "pi-antigravity-check"
             {
               nativeBuildInputs = [ pkgs.nodejs_22 ];
               src = ./.;

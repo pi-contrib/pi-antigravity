@@ -56,7 +56,7 @@ test("the package ships the delegation client, documentation, and GitHub Package
   const manifest = JSON.parse(
     readFileSync(new URL("package.json", root), "utf8"),
   );
-  assert.equal(manifest.name, "@pi-contrib/pi-agy");
+  assert.equal(manifest.name, "@pi-contrib/pi-antigravity");
   assert.equal(manifest.publishConfig?.registry, "https://npm.pkg.github.com");
   assert.deepEqual(manifest.pi.extensions, ["./src/index.ts"]);
   assert.equal(manifest.dependencies, undefined);

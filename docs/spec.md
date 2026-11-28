@@ -1,8 +1,8 @@
-# pi-agy UX & Architecture Specification
+# pi-antigravity UX & Architecture Specification
 
 ## 1. Purpose & Non-Goals
 
-`@pi-contrib/pi-agy` integrates the official Antigravity CLI (`agy`) into Pi as an **on-demand co-agent** over the documented ACP v1 stdio protocol (`agy acp`).
+`@pi-contrib/pi-antigravity` integrates the official Antigravity CLI (`agy`) into Pi as an **on-demand co-agent** over the documented ACP v1 stdio protocol (`agy acp`).
 
 ### Guardrails & Non-Goals
 - **Not a `/model` provider:** Until Google documents a model-only ACP contract ([Issue #1](./issue-1-evaluation.md)), this package does not register synthetic models or sentinel auth in Pi's `/model` or `/login` menus.

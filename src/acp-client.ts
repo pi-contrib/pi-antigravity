@@ -373,7 +373,7 @@ export class AgyAcpSession {
         {
           protocolVersion: 1,
           clientCapabilities: {},
-          clientInfo: { name: "pi-agy", version: "0.1.0" },
+          clientInfo: { name: "pi-antigravity", version: "0.1.0" },
         },
         this.startupTimeoutMs,
       );

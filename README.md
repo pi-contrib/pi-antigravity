@@ -1,21 +1,21 @@
-# Pi Agy
+# Pi Antigravity
 
 > Delegate tasks from [Pi](https://pi.dev) to Google's [Antigravity CLI](https://antigravity.google/docs/install?tab=cli) (`agy`) over ACP — live streaming, `Esc` cancel, interactive permissions, and shared conversation context.
 
-[![CI](https://github.com/pi-contrib/pi-agy/actions/workflows/ci.yml/badge.svg)](https://github.com/pi-contrib/pi-agy/actions/workflows/ci.yml)
-[![Release](https://img.shields.io/github/v/release/pi-contrib/pi-agy)](https://github.com/pi-contrib/pi-agy/releases/latest)
+[![CI](https://github.com/pi-contrib/pi-antigravity/actions/workflows/ci.yml/badge.svg)](https://github.com/pi-contrib/pi-antigravity/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/pi-contrib/pi-antigravity)](https://github.com/pi-contrib/pi-antigravity/releases/latest)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 
 ## How it works
 
-Pi Agy connects Pi to your signed-in `agy` CLI over the official ACP v1 stdio protocol (`agy acp`):
+Pi Antigravity connects Pi to your signed-in `agy` CLI over the official ACP v1 stdio protocol (`agy acp`):
 
 - **`/agy <task>`** — Runs Antigravity directly from Pi inside a cancellable (`Esc`) live streaming panel showing phase, model, elapsed time, recent tool steps, and a live response tail. Completed results are saved silently as a Pi `CustomMessage` (`triggerTurn: false`) so your next message to Pi can reference Antigravity's output without burning an extra Pi turn.
 - **`/agy` menu** — Running `/agy` with no arguments opens an interactive menu to draft a multi-line task, switch models from the live ACP model list, toggle **Permissions: Ask / Read-only**, or reset the active session.
 - **`agy` tool** — Lets Pi's active model delegate to Antigravity sequentially when you explicitly ask it to (e.g., *"Ask Antigravity to review `src/auth.ts`"*), with `Ctrl+O` expanding the full step log and Markdown output.
 - **Warm ACP session** — Reuses a lazy, session-scoped `agy acp` process across follow-up turns in the same Pi session, and resets automatically on `/new`, `/fork`, `/resume`, `/reload`, `/tree` branch switches, or exit.
 
-> **Scope note:** Pi Agy is an explicit co-agent delegation extension, not a native `/model` provider. Antigravity retains its own agent loop and tools over ACP. See the [Issue #1 evaluation](docs/issue-1-evaluation.md) and [UX & Architecture Spec](docs/spec.md).
+> **Scope note:** Pi Antigravity is an explicit co-agent delegation extension, not a native `/model` provider. Antigravity retains its own agent loop and tools over ACP. See the [Issue #1 evaluation](docs/issue-1-evaluation.md) and [UX & Architecture Spec](docs/spec.md).
 
 ## Requirements
 
@@ -34,13 +34,13 @@ The extension never installs `agy`, asks for an API key, or reads private CLI cr
 Install the latest code from GitHub without a registry login:
 
 ```sh
-pi install git:github.com/pi-contrib/pi-agy
+pi install git:github.com/pi-contrib/pi-antigravity
 ```
 
 Or, after configuring npm authentication for `npm.pkg.github.com` and the `@pi-contrib` scope, install the latest release from GitHub Packages:
 
 ```sh
-pi install npm:@pi-contrib/pi-agy
+pi install npm:@pi-contrib/pi-antigravity
 ```
 
 For a reproducible install, append a release tag (for GitHub) or a version (for npm). Restart Pi or run `/reload`.
@@ -78,7 +78,7 @@ Optional real smoke test in a disposable workspace with a signed-in `agy`:
 /agy Reply with exactly: ACP smoke test passed.
 ```
 
-Release Please opens release PRs from conventional commits on `main`. Merging one updates the manifest and changelog, tags `vX.Y.Z`, creates a GitHub Release, and publishes `@pi-contrib/pi-agy` to GitHub Packages after CI passes. Configure Actions to create pull requests and allow `GITHUB_TOKEN` package publication in the organization.
+Release Please opens release PRs from conventional commits on `main`. Merging one updates the manifest and changelog, tags `vX.Y.Z`, creates a GitHub Release, and publishes `@pi-contrib/pi-antigravity` to GitHub Packages after CI passes. Configure Actions to create pull requests and allow `GITHUB_TOKEN` package publication in the organization.
 
 ## License
 
