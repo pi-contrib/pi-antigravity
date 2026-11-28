@@ -6,6 +6,7 @@ import {
   defineTool,
   type ExtensionAPI,
   type ExtensionCommandContext,
+  type ExtensionContext,
   type ExtensionToolContext,
   formatSize,
   getMarkdownTheme,
@@ -19,6 +20,12 @@ import {
   type Component,
   Container,
   Markdown,
+  type SelectItem,
+  SelectList,
+  type SelectListTheme,
+  type SettingItem,
+  SettingsList,
+  type SettingsListTheme,
   Spacer,
   Text,
   type TUI,
@@ -36,6 +43,7 @@ import {
   type PermissionDecision,
   type PermissionOption,
   type PermissionRequest,
+  redactSecrets,
 } from "./acp-client.ts";
 
 export const CUSTOM_MESSAGE_TYPE = "agy-delegation";
@@ -62,6 +70,12 @@ const antigravityParameters = Type.Object({
     Type.Boolean({
       description:
         "Reset the warm Antigravity ACP session before running this task.",
+    }),
+  ),
+  context: Type.Optional(
+    Type.Boolean({
+      description:
+        "Share the recent Pi conversation with Antigravity as background (bounded and redacted). Defaults to the sticky /agy context setting.",
     }),
   ),
 });
@@ -91,6 +105,8 @@ export type AgyDelegationDetails = {
   responseText: string;
   durationMs?: number;
   readOnly?: boolean;
+  contextMessages?: number;
+  contextOmitted?: number;
 };
 
 type AgyToolDetails = AgyToolPartialDetails | AgyDelegationDetails;
@@ -144,6 +160,190 @@ export function truncateForLlm(text: string): string {
   });
   if (!truncated.truncated) return truncated.content;
   return `${truncated.content}\n\n[Output truncated: ${truncated.outputLines} of ${truncated.totalLines} lines (${formatSize(truncated.outputBytes)} of ${formatSize(truncated.totalBytes)})]`;
+}
+
+export const PI_CONTEXT_MAX_CHARS = 24_000;
+const PI_CONTEXT_MESSAGE_CHARS = 4_000;
+const PI_CONTEXT_TOOL_RESULT_CHARS = 1_500;
+const PI_CONTEXT_TOOL_ARGS_CHARS = 200;
+const AGY_TOOL_NAME = "agy";
+
+/** Minimal structural view of Pi's model-visible messages. */
+type PiContextMessage = {
+  role?: string;
+  content?: unknown;
+  timestamp?: number;
+  toolName?: string;
+  customType?: string;
+  command?: string;
+  output?: string;
+  exitCode?: number;
+  summary?: string;
+};
+
+export type PiContextPreamble = {
+  text: string;
+  messageCount: number;
+  omittedCount: number;
+  latestTimestamp?: number;
+};
+
+function clip(text: string, max: number): string {
+  const trimmed = text.trim();
+  return trimmed.length > max
+    ? `${trimmed.slice(0, max)}\n[… ${trimmed.length - max} more chars]`
+    : trimmed;
+}
+
+function contentText(content: unknown): string {
+  if (typeof content === "string") return content;
+  if (!Array.isArray(content)) return "";
+  return content
+    .map((part) => {
+      const block = part as { type?: string; text?: string };
+      if (block.type === "text") return block.text ?? "";
+      if (block.type === "image") return "[image]";
+      return "";
+    })
+    .filter(Boolean)
+    .join("\n");
+}
+
+/** Render one Pi message as transcript text; undefined to skip it. */
+function renderPiMessage(message: PiContextMessage): string | undefined {
+  switch (message.role) {
+    case "user": {
+      const text = contentText(message.content);
+      return text.trim()
+        ? `User:\n${clip(text, PI_CONTEXT_MESSAGE_CHARS)}`
+        : undefined;
+    }
+    case "assistant": {
+      const parts: string[] = [];
+      for (const part of Array.isArray(message.content)
+        ? message.content
+        : []) {
+        const block = part as {
+          type?: string;
+          text?: string;
+          name?: string;
+          arguments?: unknown;
+        };
+        if (block.type === "text" && block.text?.trim()) {
+          parts.push(clip(block.text, PI_CONTEXT_MESSAGE_CHARS));
+        } else if (block.type === "toolCall" && block.name !== AGY_TOOL_NAME) {
+          const args = clip(
+            JSON.stringify(block.arguments ?? {}),
+            PI_CONTEXT_TOOL_ARGS_CHARS,
+          ).replace(/\n\[… \d+ more chars\]$/, "…");
+          parts.push(`→ ${block.name ?? "tool"} ${args}`);
+        }
+      }
+      return parts.length > 0 ? `Pi:\n${parts.join("\n")}` : undefined;
+    }
+    case "toolResult": {
+      if (message.toolName === AGY_TOOL_NAME) return undefined;
+      const text = contentText(message.content);
+      return text.trim()
+        ? `← ${message.toolName ?? "tool"} result:\n${clip(text, PI_CONTEXT_TOOL_RESULT_CHARS)}`
+        : undefined;
+    }
+    case "bashExecution": {
+      const exit =
+        typeof message.exitCode === "number"
+          ? ` (exit ${message.exitCode})`
+          : "";
+      return `User ran $ ${message.command ?? ""}${exit}:\n${clip(message.output ?? "", PI_CONTEXT_TOOL_RESULT_CHARS)}`;
+    }
+    case "custom": {
+      if (message.customType === CUSTOM_MESSAGE_TYPE) return undefined;
+      const text = contentText(message.content);
+      return text.trim()
+        ? `Note (${message.customType ?? "extension"}):\n${clip(text, PI_CONTEXT_TOOL_RESULT_CHARS)}`
+        : undefined;
+    }
+    case "compactionSummary":
+    case "branchSummary":
+      return message.summary?.trim()
+        ? `Summary of earlier conversation:\n${clip(message.summary, PI_CONTEXT_MESSAGE_CHARS)}`
+        : undefined;
+    default:
+      return undefined;
+  }
+}
+
+/**
+ * Build a bounded, redacted transcript of the Pi conversation (newest messages
+ * win) to hand Antigravity as background. Messages at or before
+ * `sinceTimestamp` were already shared with the warm session and are skipped.
+ * Earlier Antigravity delegations are omitted because agy already has them.
+ */
+export function buildPiContextPreamble(
+  messages: readonly unknown[],
+  options: { maxChars?: number; sinceTimestamp?: number } = {},
+): PiContextPreamble | undefined {
+  const maxChars = options.maxChars ?? PI_CONTEXT_MAX_CHARS;
+  const fresh = (messages as PiContextMessage[]).filter(
+    (message) =>
+      options.sinceTimestamp === undefined ||
+      typeof message.timestamp !== "number" ||
+      message.timestamp > options.sinceTimestamp,
+  );
+  const rendered: string[] = [];
+  let used = 0;
+  let omitted = 0;
+  let latestTimestamp: number | undefined;
+  for (let i = fresh.length - 1; i >= 0; i -= 1) {
+    const message = fresh[i];
+    const text = renderPiMessage(message);
+    if (typeof message.timestamp === "number") {
+      latestTimestamp = Math.max(latestTimestamp ?? 0, message.timestamp);
+    }
+    if (!text) continue;
+    if (used + text.length > maxChars) {
+      omitted = fresh
+        .slice(0, i + 1)
+        .filter((m) => renderPiMessage(m) !== undefined).length;
+      break;
+    }
+    rendered.unshift(redactSecrets(text));
+    used += text.length + 2;
+  }
+  if (rendered.length === 0) return undefined;
+  const header = [
+    "Background from the user's Pi coding session (another coding agent working in this same repository). Use it for context only; the task that follows is what to do.",
+    options.sinceTimestamp !== undefined
+      ? "This continues the Pi context shared with you earlier in this session."
+      : undefined,
+    omitted > 0 ? `[${omitted} earlier messages omitted]` : undefined,
+  ]
+    .filter(Boolean)
+    .join("\n");
+  return {
+    text: `<pi_conversation>\n${header}\n\n${rendered.join("\n\n")}\n</pi_conversation>`,
+    messageCount: rendered.length,
+    omittedCount: omitted,
+    latestTimestamp,
+  };
+}
+
+/** Prefix the task with shared Pi context, if any. */
+export function withPiContext(
+  task: string,
+  preamble: PiContextPreamble | undefined,
+): string {
+  return preamble ? `${preamble.text}\n\nTask:\n${task}` : task;
+}
+
+function formatContextLine(
+  details: Pick<AgyDelegationDetails, "contextMessages" | "contextOmitted">,
+): string | undefined {
+  if (!details.contextMessages) return undefined;
+  const plural = details.contextMessages === 1 ? "" : "s";
+  const omitted = details.contextOmitted
+    ? ` (${details.contextOmitted} older omitted)`
+    : "";
+  return `Shared Pi context: ${details.contextMessages} message${plural}${omitted}`;
 }
 
 /** Disambiguate ACP permission option labels so selection always maps to the exact optionId. */
@@ -362,6 +562,237 @@ class AgyLivePanel implements Component {
   }
 }
 
+const DELEGATE_ACTION = "Delegate task...";
+const SETTINGS_ACTION = "Settings...";
+const RESET_ACTION = "Reset session";
+const PERMISSION_VALUES = ["Ask", "Read-only"] as const;
+const PERMISSION_DESCRIPTIONS: Record<
+  (typeof PERMISSION_VALUES)[number],
+  string
+> = {
+  Ask: "Ask: Antigravity's permission requests are shown in Pi.",
+  "Read-only":
+    "Read-only: edit and command permission prompts are auto-denied without interrupting you.",
+};
+
+type SettingsSnapshot = {
+  readOnly: boolean;
+  shareContext: boolean;
+};
+
+export type SettingsBindings = {
+  current: () => SettingsSnapshot;
+  /** Switch the session model; resolves to the display name. */
+  setModel: (modelId: string) => Promise<string | undefined>;
+  setReadOnly: (enabled: boolean) => void;
+  setShareContext: (enabled: boolean) => void;
+};
+
+function settingsListTheme(theme: Theme): SettingsListTheme {
+  return {
+    label: (text, selected) => (selected ? theme.fg("accent", text) : text),
+    value: (text, selected) =>
+      selected ? theme.fg("accent", text) : theme.fg("muted", text),
+    description: (text) => theme.fg("dim", text),
+    cursor: theme.fg("accent", "→ "),
+    hint: (text) => theme.fg("dim", text),
+  };
+}
+
+function selectListTheme(theme: Theme): SelectListTheme {
+  return {
+    selectedPrefix: (text) => theme.fg("accent", text),
+    selectedText: (text) => theme.fg("accent", text),
+    description: (text) => theme.fg("muted", text),
+    scrollInfo: (text) => theme.fg("muted", text),
+    noMatch: (text) => theme.fg("muted", text),
+  };
+}
+
+/** Titled picker shown as a SettingsList submenu (Esc returns to the list). */
+class PickerSubmenu extends Container {
+  private readonly list: SelectList;
+
+  constructor(
+    theme: Theme,
+    title: string,
+    description: string,
+    items: SelectItem[],
+    currentValue: string,
+    onSelect: (value: string) => void,
+    onCancel: () => void,
+  ) {
+    super();
+    this.addChild(new Text(theme.bold(theme.fg("accent", title)), 0, 0));
+    this.addChild(new Spacer(1));
+    this.addChild(new Text(theme.fg("muted", description), 0, 0));
+    this.addChild(new Spacer(1));
+    this.list = new SelectList(
+      items,
+      Math.max(1, Math.min(items.length, 10)),
+      selectListTheme(theme),
+      { minPrimaryColumnWidth: 12, maxPrimaryColumnWidth: 32 },
+    );
+    const index = items.findIndex((item) => item.value === currentValue);
+    if (index >= 0) this.list.setSelectedIndex(index);
+    this.list.onSelect = (item) => onSelect(item.value);
+    this.list.onCancel = onCancel;
+    this.addChild(this.list);
+    this.addChild(new Spacer(1));
+    this.addChild(
+      new Text(theme.fg("dim", "  Enter to select · Esc to go back"), 0, 0),
+    );
+  }
+
+  handleInput(data: string): void {
+    this.list.handleInput(data);
+  }
+}
+
+function modelValueLabel(session: AgyAcpSession): string {
+  return session.getModelName() ?? "default";
+}
+
+/**
+ * Persistent `/agy` settings screen built on Pi's SettingsList idiom:
+ * Enter/Space cycles simple values in place, Model opens a live picker,
+ * and nothing closes until Esc.
+ */
+export function createSettingsPanel(
+  tui: TUI,
+  theme: Theme,
+  session: AgyAcpSession,
+  bindings: SettingsBindings,
+  onClose: () => void,
+  onError: (message: string) => void = () => {},
+): Component & { capturesViewportInput?: boolean } {
+  const state = bindings.current();
+  const permissionValue = (readOnly: boolean) =>
+    readOnly ? PERMISSION_VALUES[1] : PERMISSION_VALUES[0];
+
+  const permissionItem: SettingItem = {
+    id: "permissions",
+    label: "Permissions",
+    description: PERMISSION_DESCRIPTIONS[permissionValue(state.readOnly)],
+    currentValue: permissionValue(state.readOnly),
+    values: [...PERMISSION_VALUES],
+  };
+
+  const items: SettingItem[] = [
+    {
+      id: "model",
+      label: "Model",
+      description:
+        "Model for this Antigravity session, as reported live by agy over ACP.",
+      currentValue: modelValueLabel(session),
+      submenu: (_value, rawDone) => {
+        // Async model switches may settle after Esc; close the submenu once.
+        let settled = false;
+        const done = (value?: string) => {
+          if (settled) return;
+          settled = true;
+          rawDone(value);
+        };
+        const models = session.getAvailableModels();
+        const options: SelectItem[] =
+          models.length > 0
+            ? models.map((model) => ({
+                value: model.id,
+                label: model.name,
+                description: model.name !== model.id ? model.id : undefined,
+              }))
+            : [
+                {
+                  value: "",
+                  label: "No models reported",
+                  description: "agy did not report selectable models",
+                },
+              ];
+        return new PickerSubmenu(
+          theme,
+          "Model",
+          "Models reported live by Antigravity.",
+          options,
+          session.getModelId() ?? "",
+          (value) => {
+            if (!value || value === session.getModelId()) {
+              done();
+              return;
+            }
+            bindings
+              .setModel(value)
+              .then((name) => {
+                const label = name ?? value;
+                if (settled) list.updateValue("model", label);
+                else done(label);
+              })
+              .catch((error: unknown) => {
+                onError(
+                  error instanceof Error
+                    ? error.message
+                    : "Failed to switch Antigravity model.",
+                );
+                done();
+              })
+              .finally(() => tui.requestRender());
+          },
+          () => done(),
+        );
+      },
+    },
+    permissionItem,
+    {
+      id: "context",
+      label: "Share Pi conversation",
+      description:
+        "Prepend the recent Pi conversation (bounded, redacted) to /agy tasks. The agy tool can override this per call.",
+      currentValue: state.shareContext ? "on" : "off",
+      values: ["off", "on"],
+    },
+  ];
+
+  const list = new SettingsList(
+    items,
+    items.length + 2,
+    settingsListTheme(theme),
+    (id, value) => {
+      if (id === "permissions") {
+        const readOnly = value === PERMISSION_VALUES[1];
+        bindings.setReadOnly(readOnly);
+        permissionItem.description =
+          PERMISSION_DESCRIPTIONS[permissionValue(readOnly)];
+      } else if (id === "context") {
+        bindings.setShareContext(value === "on");
+      }
+    },
+    onClose,
+  );
+
+  const container = new Container();
+  container.addChild(
+    new Text(theme.bold(theme.fg("accent", "Antigravity settings")), 0, 0),
+  );
+  container.addChild(
+    new Text(
+      theme.fg("dim", "Sticky for this Pi session · defaults for the agy tool"),
+      0,
+      0,
+    ),
+  );
+  container.addChild(new Spacer(1));
+  container.addChild(list);
+
+  return {
+    capturesViewportInput: list.capturesViewportInput,
+    render: (width) => container.render(width),
+    invalidate: () => container.invalidate(),
+    handleInput: (data) => {
+      list.handleInput(data);
+      tui.requestRender();
+    },
+  };
+}
+
 export class AgySessionManager {
   private readonly options: AgyAcpSessionOptions;
   private session: AgyAcpSession | undefined;
@@ -442,6 +873,9 @@ function renderMessageCard(
   if (details.readOnly) {
     headerParts.push(theme.fg("muted", "[read-only]"));
   }
+  if (details.contextMessages) {
+    headerParts.push(theme.fg("muted", "+ctx"));
+  }
   if (details.durationMs !== undefined) {
     headerParts.push(theme.fg("dim", formatDuration(details.durationMs)));
   }
@@ -460,6 +894,11 @@ function renderMessageCard(
     ? details.task
     : formatCompactLine(details.task, 110);
   box.addChild(new Text(theme.fg("dim", `▸ ${taskText}`), 0, 0));
+
+  const contextLine = expanded ? formatContextLine(details) : undefined;
+  if (contextLine) {
+    box.addChild(new Text(theme.fg("dim", contextLine), 0, 0));
+  }
 
   if (details.activities.length > 0) {
     if (expanded) {
@@ -515,10 +954,50 @@ export function createAgyExtension(sessionOptions: AgyAcpSessionOptions = {}) {
   return function agy(pi: ExtensionAPI): void {
     const manager = new AgySessionManager(sessionOptions);
     let readOnlyMode = false;
+    let shareContext = false;
+    /** Newest Pi message timestamp already shared with each warm session. */
+    const sharedThrough = new WeakMap<AgyAcpSession, number>();
+
+    const resetStickyPreferences = () => {
+      readOnlyMode = false;
+      shareContext = false;
+    };
+
+    /**
+     * Build the Pi-context preamble for a turn. A warm session only receives
+     * messages newer than what it already saw; a cold one gets the full
+     * bounded window.
+     */
+    const preparePiContext = (
+      session: AgyAcpSession,
+      ctx: Partial<Pick<ExtensionContext, "sessionManager">>,
+      enabled: boolean,
+    ): PiContextPreamble | undefined => {
+      if (!enabled) return undefined;
+      if (!session.isActive()) sharedThrough.delete(session);
+      let messages: unknown[] = [];
+      try {
+        messages = ctx.sessionManager?.buildSessionProjection().messages ?? [];
+      } catch {
+        return undefined;
+      }
+      return buildPiContextPreamble(messages, {
+        sinceTimestamp: sharedThrough.get(session),
+      });
+    };
+
+    const markPiContextShared = (
+      session: AgyAcpSession,
+      preamble: PiContextPreamble | undefined,
+    ): void => {
+      if (preamble?.latestTimestamp !== undefined) {
+        sharedThrough.set(session, preamble.latestTimestamp);
+      }
+    };
 
     pi.on("session_start", async (event) => {
       if (event.reason !== "startup") {
-        readOnlyMode = false;
+        resetStickyPreferences();
         await manager.reset();
       }
     });
@@ -530,7 +1009,7 @@ export function createAgyExtension(sessionOptions: AgyAcpSessionOptions = {}) {
     });
 
     pi.on("session_shutdown", async () => {
-      readOnlyMode = false;
+      resetStickyPreferences();
       await manager.reset();
     });
 
@@ -579,6 +1058,9 @@ export function createAgyExtension(sessionOptions: AgyAcpSessionOptions = {}) {
         }
         if (args.newSession) {
           parts.push(theme.fg("muted", "[new session]"));
+        }
+        if (args.context) {
+          parts.push(theme.fg("muted", "[+context]"));
         }
         const taskPreview = args.task
           ? context.expanded
@@ -664,6 +1146,9 @@ export function createAgyExtension(sessionOptions: AgyAcpSessionOptions = {}) {
         if (details?.readOnly) {
           headerParts.push(theme.fg("muted", "[read-only]"));
         }
+        if (details?.contextMessages) {
+          headerParts.push(theme.fg("muted", "+ctx"));
+        }
         const durationLabel =
           timerText ??
           (details?.durationMs !== undefined
@@ -695,6 +1180,12 @@ export function createAgyExtension(sessionOptions: AgyAcpSessionOptions = {}) {
         container.addChild(
           new Text(headerParts.join(theme.fg("dim", " · ")), 0, 0),
         );
+
+        const contextLine =
+          expanded && details ? formatContextLine(details) : undefined;
+        if (contextLine) {
+          container.addChild(new Text(theme.fg("dim", contextLine), 0, 0));
+        }
 
         if (expanded && activityCount > 0 && details?.activities) {
           container.addChild(new Spacer(1));
@@ -735,34 +1226,43 @@ export function createAgyExtension(sessionOptions: AgyAcpSessionOptions = {}) {
             await manager.reset();
           }
           const session = await manager.getOrCreate(ctx.cwd);
-          const result = await session.runTurn(params.task, {
-            model: params.model,
-            signal: effectiveSignal,
-            onPermission: (request) =>
-              handlePermissionPrompt(request, ctx, effectiveSignal, readOnly),
-            onActivity: (activity) => {
-              const statusText =
-                activity.phase === "permission"
-                  ? `Waiting for approval: ${activity.text}`
-                  : activity.text;
-              const update:
-                | AgentToolUpdateCallback<AgyToolDetails>
-                | undefined = onUpdate;
-              update?.({
-                content: [{ type: "text", text: statusText }],
-                details: {
-                  partial: true,
-                  phase: activity.phase,
-                  statusText,
-                  model: activity.model,
-                  activities: activity.activities,
-                  preview: activity.preview,
-                  readOnly,
-                },
-              });
+          const preamble = preparePiContext(
+            session,
+            ctx,
+            params.context ?? shareContext,
+          );
+          const result = await session.runTurn(
+            withPiContext(params.task, preamble),
+            {
+              model: params.model,
+              signal: effectiveSignal,
+              onPermission: (request) =>
+                handlePermissionPrompt(request, ctx, effectiveSignal, readOnly),
+              onActivity: (activity) => {
+                const statusText =
+                  activity.phase === "permission"
+                    ? `Waiting for approval: ${activity.text}`
+                    : activity.text;
+                const update:
+                  | AgentToolUpdateCallback<AgyToolDetails>
+                  | undefined = onUpdate;
+                update?.({
+                  content: [{ type: "text", text: statusText }],
+                  details: {
+                    partial: true,
+                    phase: activity.phase,
+                    statusText,
+                    model: activity.model,
+                    activities: activity.activities,
+                    preview: activity.preview,
+                    readOnly,
+                  },
+                });
+              },
             },
-          });
+          );
 
+          markPiContextShared(session, preamble);
           const responseText =
             result.text ||
             `(Antigravity: ${formatStopReason(result.stopReason)}.)`;
@@ -777,6 +1277,8 @@ export function createAgyExtension(sessionOptions: AgyAcpSessionOptions = {}) {
               responseText,
               durationMs: result.durationMs,
               readOnly,
+              contextMessages: preamble?.messageCount,
+              contextOmitted: preamble?.omittedCount || undefined,
             },
           };
         } catch (error) {
@@ -811,6 +1313,8 @@ export function createAgyExtension(sessionOptions: AgyAcpSessionOptions = {}) {
       ctx: ExtensionCommandContext,
     ): Promise<void> => {
       const session = await manager.getOrCreate(ctx.cwd);
+      const preamble = preparePiContext(session, ctx, shareContext);
+      const prompt = withPiContext(task, preamble);
 
       let result: DelegationResult;
       if (ctx.mode === "tui" && ctx.hasUI) {
@@ -828,7 +1332,7 @@ export function createAgyExtension(sessionOptions: AgyAcpSessionOptions = {}) {
             () => abortController.abort(),
           );
           session
-            .runTurn(task, {
+            .runTurn(prompt, {
               signal: abortController.signal,
               onPermission: (request) =>
                 handlePermissionPrompt(
@@ -853,13 +1357,14 @@ export function createAgyExtension(sessionOptions: AgyAcpSessionOptions = {}) {
         }
         result = outcome.result;
       } else {
-        result = await session.runTurn(task, {
+        result = await session.runTurn(prompt, {
           signal: ctx.signal,
           onPermission: (request) =>
             handlePermissionPrompt(request, ctx, ctx.signal, readOnly),
         });
       }
 
+      markPiContextShared(session, preamble);
       const responseText = result.text || "No response text was returned.";
       if (ctx.mode === "print") {
         const header = delegationHeader(result.stopReason, false);
@@ -867,6 +1372,7 @@ export function createAgyExtension(sessionOptions: AgyAcpSessionOptions = {}) {
           `${header.icon} Antigravity`,
           result.model,
           readOnly ? "[read-only]" : undefined,
+          preamble ? "+ctx" : undefined,
           formatDuration(result.durationMs),
           result.stopReason !== "end_turn"
             ? formatStopReason(result.stopReason)
@@ -895,97 +1401,89 @@ export function createAgyExtension(sessionOptions: AgyAcpSessionOptions = {}) {
             responseText,
             durationMs: result.durationMs,
             readOnly,
+            contextMessages: preamble?.messageCount,
+            contextOmitted: preamble?.omittedCount || undefined,
           },
         },
         { triggerTurn: false },
       );
     };
 
-    const showModelPicker = async (
+    const showSettings = async (
       ctx: ExtensionCommandContext,
     ): Promise<void> => {
       const session = await manager.getOrCreate(ctx.cwd);
       await session.ensureConnected(undefined, ctx.signal);
-      const models = session.getAvailableModels();
-      if (models.length === 0) {
-        ctx.ui.notify(
-          "No selectable models were reported by agy ACP.",
-          "warning",
-        );
-        return;
-      }
-      const currentId = session.getModelId();
-      const entries = models.map((model) => {
-        const currentTag = model.id === currentId ? " (current)" : "";
-        const label =
-          model.name !== model.id
-            ? `${model.name} [${model.id}]${currentTag}`
-            : `${model.id}${currentTag}`;
-        return { label, id: model.id };
-      });
-      const selected = await ctx.ui.select(
-        "Select Antigravity model",
-        entries.map((entry) => entry.label),
-      );
-      if (!selected) return;
-      const match = entries.find((entry) => entry.label === selected);
-      if (!match) return;
-      const resolvedName = await session.setModel(match.id, ctx.signal);
-      ctx.ui.notify(
-        `Antigravity model set to ${resolvedName ?? match.id}.`,
-        "info",
+      await ctx.ui.custom<void>((tui, theme, _keybindings, done) =>
+        createSettingsPanel(
+          tui,
+          theme,
+          session,
+          {
+            current: () => ({ readOnly: readOnlyMode, shareContext }),
+            setModel: (modelId) => session.setModel(modelId, ctx.signal),
+            setReadOnly: (enabled) => {
+              readOnlyMode = enabled;
+            },
+            setShareContext: (enabled) => {
+              shareContext = enabled;
+            },
+          },
+          () => done(undefined),
+          (message) => ctx.ui.notify(message, "error"),
+        ),
       );
     };
 
+    const describeStatus = (): string => {
+      const active = manager.getActiveSession();
+      return [
+        "Antigravity",
+        active?.getModelName(),
+        readOnlyMode ? "Read-only" : undefined,
+        shareContext ? "+Pi context" : undefined,
+        active ? "active session" : "idle",
+      ]
+        .filter(Boolean)
+        .join(" · ");
+    };
+
+    /**
+     * Bare `/agy`: an action menu. "Settings..." opens a persistent settings
+     * screen and returns here on Esc, so you can configure and then delegate
+     * without re-running the command.
+     */
     const showCommandMenu = async (
       ctx: ExtensionCommandContext,
     ): Promise<void> => {
-      const active = manager.getActiveSession();
-      const statusParts = [
-        "Antigravity",
-        active?.getModelName(),
-        active ? "active session" : "idle",
-        readOnlyMode ? "read-only" : undefined,
-      ].filter(Boolean);
-      const toggleLabel = readOnlyMode
-        ? "Permissions: Read-only (switch to Ask)"
-        : "Permissions: Ask (switch to Read-only)";
-      const options = [
-        "Delegate task...",
-        "Switch model...",
-        toggleLabel,
-        ...(active ? ["Reset session"] : []),
-      ];
-      const choice = await ctx.ui.select(statusParts.join(" · "), options);
-      if (!choice) return;
+      for (;;) {
+        const options = [
+          DELEGATE_ACTION,
+          SETTINGS_ACTION,
+          ...(manager.getActiveSession() ? [RESET_ACTION] : []),
+        ];
+        const choice = await ctx.ui.select(describeStatus(), options);
+        if (!choice) return;
 
-      if (choice === "Reset session") {
-        await manager.reset();
-        ctx.ui.notify("Antigravity session reset.", "info");
-        return;
-      }
-      if (choice === "Switch model...") {
-        await showModelPicker(ctx);
-        return;
-      }
-      if (choice === toggleLabel) {
-        readOnlyMode = !readOnlyMode;
-        ctx.ui.notify(
-          readOnlyMode
-            ? "Antigravity permissions set to Read-only (auto-deny)."
-            : "Antigravity permissions set to Ask.",
-          "info",
-        );
-        return;
-      }
+        if (choice === SETTINGS_ACTION) {
+          await showSettings(ctx);
+          continue;
+        }
+        if (choice === RESET_ACTION) {
+          await manager.reset();
+          ctx.ui.notify("Antigravity session reset.", "info");
+          continue;
+        }
 
-      const promptTitle = readOnlyMode
-        ? "Delegate read-only task to Antigravity:"
-        : "Delegate task to Antigravity:";
-      const drafted = await ctx.ui.editor(promptTitle);
-      const task = drafted?.trim();
-      if (!task) return;
-      await runSlashDelegation(task, readOnlyMode, ctx);
+        const promptTitle = readOnlyMode
+          ? "Delegate read-only task to Antigravity:"
+          : "Delegate task to Antigravity:";
+        const drafted = await ctx.ui.editor(promptTitle);
+        const task = drafted?.trim();
+        if (!task) continue;
+        await runSlashDelegation(task, readOnlyMode, ctx);
+        return;
+      }
     };
 
     pi.registerCommand("agy", {

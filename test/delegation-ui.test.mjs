@@ -39,6 +39,10 @@ function setup(mode = "tui", options = mockSessionOptions) {
   let command;
   let messageRenderer;
   const lifecycle = new Map();
+  /** Matchers consumed by ctx.ui.select; `null` simulates Esc. */
+  const selectQueue = [];
+  /** Key scripts (or functions) run against the settings panel when it opens. */
+  const settingsScripts = [];
 
   createAgyExtension(options)({
     on(event, handler) {
@@ -71,6 +75,12 @@ function setup(mode = "tui", options = mockSessionOptions) {
       },
       async select(title, choices, opts) {
         events.push(["select", title, choices, opts]);
+        if (selectQueue.length > 0) {
+          const matcher = selectQueue.shift();
+          return matcher
+            ? choices.find((choice) => matcher(choice))
+            : undefined;
+        }
         return choices[0];
       },
       async editor(title) {
@@ -91,12 +101,31 @@ function setup(mode = "tui", options = mockSessionOptions) {
           };
           component = factory(fakeTui, theme, keybindings, done);
           events.push(["custom:component", component]);
+          if (
+            component.render(100).join("\n").includes("Antigravity settings")
+          ) {
+            const script = settingsScripts.shift() ?? ["\x1b"];
+            setTimeout(async () => {
+              if (typeof script === "function") await script(component);
+              else for (const key of script) component.handleInput(key);
+            }, 0);
+          }
         });
       },
     },
   };
 
-  return { ctx, events, theme, tool, command, messageRenderer, lifecycle };
+  return {
+    ctx,
+    events,
+    theme,
+    tool,
+    command,
+    messageRenderer,
+    lifecycle,
+    selectQueue,
+    settingsScripts,
+  };
 }
 
 test("/agy in TUI runs inside ctx.ui.custom live panel and sends one CustomMessage", async () => {
@@ -308,16 +337,65 @@ test("antigravity tool renders call header, partial progress, and collapsed 15-l
   assert.match(expanded, /Item line 30/);
 });
 
-test("bare /agy in TUI opens the interactive menu and RPC mode skips ctx.ui.custom", async () => {
+test("bare /agy opens an action menu; Settings is a persistent SettingsList screen; RPC mode skips ctx.ui.custom", async () => {
+  const UP = "\x1b[A";
+  const DOWN = "\x1b[B";
+  const ENTER = "\r";
+  const ESC = "\x1b";
   const tuiSetup = setup("tui");
   try {
     await tuiSetup.command.handler("", tuiSetup.ctx);
     const selectEvent = tuiSetup.events.find(([type]) => type === "select");
-    assert.ok(selectEvent);
-    assert.ok(selectEvent[2].includes("Delegate task..."));
-    assert.ok(selectEvent[2].includes("Switch model..."));
+    assert.deepEqual(selectEvent[2], ["Delegate task...", "Settings..."]);
+    assert.equal(selectEvent[1], "Antigravity · idle");
     assert.ok(tuiSetup.events.some(([type]) => type === "editor"));
     assert.ok(tuiSetup.events.some(([type]) => type === "message"));
+
+    // One settings visit: toggle permissions and sharing in place, switch
+    // model through the picker, then Esc back to the action menu.
+    const screens = [];
+    tuiSetup.selectQueue.push((o) => o === "Settings...", null);
+    tuiSetup.settingsScripts.push(async (panel) => {
+      screens.push(panel.render(100).join("\n"));
+      panel.handleInput(DOWN); // Permissions
+      panel.handleInput(ENTER);
+      panel.handleInput(DOWN); // Share Pi conversation
+      panel.handleInput(ENTER);
+      screens.push(panel.render(100).join("\n"));
+      panel.handleInput(UP);
+      panel.handleInput(UP); // Model
+      panel.handleInput(ENTER);
+      screens.push(panel.render(100).join("\n"));
+      panel.handleInput(DOWN);
+      panel.handleInput(ENTER); // async setModel
+      for (let i = 0; i < 100; i += 1) {
+        const text = panel.render(100).join("\n");
+        if (/Model\s+Gemini 4 Neon \(High\)/.test(text)) break;
+        await new Promise((resolve) => setTimeout(resolve, 10));
+      }
+      screens.push(panel.render(100).join("\n"));
+      panel.handleInput(ESC); // close settings
+    });
+    await tuiSetup.command.handler("", tuiSetup.ctx);
+
+    const [initial, afterToggles, modelPicker, afterModel] = screens;
+    assert.match(initial, /Antigravity settings/);
+    assert.match(initial, /Model\s+Gemini 4 Neon \(Medium\)/);
+    assert.match(initial, /Permissions\s+Ask/);
+    assert.match(initial, /Share Pi conversation\s+off/);
+    assert.match(afterToggles, /Permissions\s+Read-only/);
+    assert.match(afterToggles, /Share Pi conversation\s+on/);
+    assert.match(modelPicker, /Models reported live by Antigravity/);
+    assert.match(modelPicker, /Gemini 4 Neon \(High\)/);
+    assert.match(afterModel, /Model\s+Gemini 4 Neon \(High\)/);
+
+    // Esc from settings returned to the action menu, whose title reflects the changes.
+    const menus = tuiSetup.events.filter(([type]) => type === "select");
+    assert.equal(
+      menus.at(-1)[1],
+      "Antigravity · Gemini 4 Neon (High) · Read-only · +Pi context · active session",
+    );
+    assert.ok(menus.at(-1)[2].includes("Reset session"));
   } finally {
     await tuiSetup.lifecycle.get("session_shutdown")?.(
       { type: "session_shutdown", reason: "quit" },
