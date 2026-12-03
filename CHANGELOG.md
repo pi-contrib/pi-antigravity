@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.5.0](https://github.com/pi-contrib/pi-antigravity/compare/v0.4.0...v0.5.0) (2026-12-03)
+
+
+### Features
+
+* expose ACP slash commands in /agy Commands..., completions, and inline dispatch ([50a0575](https://github.com/pi-contrib/pi-antigravity/commit/50a05757f0f5c9308c8ee23a57787d494bf6849d))
+
 ## [0.4.0](https://github.com/pi-contrib/pi-antigravity/compare/v0.3.0...v0.4.0) (2026-12-03)
 
 
