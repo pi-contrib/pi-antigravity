@@ -1,6 +1,23 @@
 import { type ChildProcessWithoutNullStreams, spawn } from "node:child_process";
-import { relative } from "node:path";
+import { readFileSync } from "node:fs";
 import { createInterface, type Interface } from "node:readline";
+import {
+  AgentError,
+  type DelegationActivity,
+  type DelegationPhase,
+  killChildGroup,
+  redactSecrets,
+  sanitizeExcerpt,
+  shortenPath,
+  waitForExit,
+} from "@pi-contrib/pi-agent";
+
+export {
+  type DelegationActivity,
+  type DelegationPhase,
+  redactSecrets,
+  sanitizeExcerpt,
+};
 
 const DEFAULT_STARTUP_TIMEOUT_MS = 15_000;
 const DEFAULT_TURN_TIMEOUT_MS = 5 * 60_000;
@@ -10,24 +27,20 @@ const KILL_GRACE_MS = 2_000;
 export const MAX_OUTPUT_CHARS = 200_000;
 const STREAM_PREVIEW_CHARS = 1_200;
 
-/** Redact obvious credential shapes while preserving line structure. */
-export function redactSecrets(text: string): string {
-  return text
-    .replace(/ya29\.[A-Za-z0-9._-]+/g, "ya29.<redacted>")
-    .replace(/AIza[0-9A-Za-z_-]{10,}/g, "AIza<redacted>")
-    .replace(/sk-ant-[A-Za-z0-9_-]{10,}/g, "sk-ant-<redacted>")
-    .replace(/sk-(?!ant-<redacted>)[A-Za-z0-9_-]{10,}/g, "sk-<redacted>")
-    .replace(/Bearer\s+[A-Za-z0-9._-]+/gi, "Bearer <redacted>")
-    .replace(/oauth[^\s]*token[^\s]*/gi, "<redacted>");
+function readPackageVersion(): string {
+  try {
+    const raw = readFileSync(
+      new URL("../package.json", import.meta.url),
+      "utf8",
+    );
+    const parsed = JSON.parse(raw) as { version?: unknown };
+    return typeof parsed.version === "string" ? parsed.version : "0.0.0";
+  } catch {
+    return "0.0.0";
+  }
 }
 
-/** Redact obvious credential shapes before showing any upstream text. */
-export function sanitizeExcerpt(message: string, maxLength = 120): string {
-  const oneLine = redactSecrets(message).replace(/\s+/g, " ").trim();
-  return oneLine.length > maxLength
-    ? `${oneLine.slice(0, Math.max(0, maxLength - 3))}...`
-    : oneLine;
-}
+export const CLIENT_VERSION = readPackageVersion();
 
 function isAuthMessage(message: string): boolean {
   return /^authentication required|not logged in|unauthenticated|sign in required/i.test(
@@ -77,23 +90,6 @@ export type PermissionHandler = (
   request: PermissionRequest,
 ) => Promise<PermissionDecision>;
 
-export type DelegationPhase =
-  | "starting"
-  | "thinking"
-  | "message"
-  | "tool"
-  | "permission"
-  | "cancelling"
-  | "finished";
-
-export type DelegationActivity = {
-  phase: DelegationPhase;
-  text: string;
-  model?: string;
-  activities: string[];
-  preview?: string;
-};
-
 export type DelegationResult = {
   text: string;
   stopReason: string;
@@ -115,7 +111,6 @@ export type AgyQuestion = {
 /**
  * Appended to agy's system prompt so it asks through `ask_question` (which
  * Pi shows in its question panel) instead of writing questions as prose.
- * Without it agy only uses the tool for commands like /grill.
  */
 export const AGY_QUESTION_INSTRUCTIONS =
   "When you need information, preferences, or decisions from the user, ask with the ask_question tool instead of writing the questions in your reply. Offer 2-4 options per question when sensible, recommended option first.";
@@ -162,51 +157,6 @@ export function parseAskQuestions(
   return questions;
 }
 
-/** Format the user's answers as the follow-up prompt sent back to agy. */
-export function formatQuestionAnswers(
-  answers: Array<{ question: string; answer: string }>,
-): string {
-  const lines = [ANSWERS_HEADING];
-  answers.forEach(({ question, answer }, index) => {
-    lines.push(`${index + 1}. ${question}`);
-    // Typed answers may span lines; indent continuations under "Answer:".
-    lines.push(`   Answer: ${answer.replace(/\r?\n/g, "\n           ")}`);
-  });
-  return lines.join("\n");
-}
-
-const ANSWERS_HEADING = "Answers to your questions:";
-
-/**
- * Parse a prompt built by {@link formatQuestionAnswers} (optionally followed by
- * a blank line and a note) back into question/answer pairs, for display.
- * Returns undefined for any other task text.
- */
-export function parseQuestionAnswers(
-  task: string,
-):
-  | { answers: Array<{ question: string; answer: string }>; note?: string }
-  | undefined {
-  if (!task.startsWith(`${ANSWERS_HEADING}\n`)) return undefined;
-  const [body = "", ...rest] = task
-    .slice(ANSWERS_HEADING.length + 1)
-    .split("\n\n");
-  const answers: Array<{ question: string; answer: string }> = [];
-  for (const line of body.split("\n")) {
-    const question = /^\d+\. (.*)$/.exec(line);
-    const answer = /^ {3}Answer: (.*)$/.exec(line);
-    const last = answers[answers.length - 1];
-    if (question) answers.push({ question: question[1] ?? "", answer: "" });
-    else if (answer && last) last.answer = answer[1] ?? "";
-    else if (last && line.startsWith("           ")) {
-      last.answer += `\n${line.slice(11)}`;
-    } else return undefined;
-  }
-  if (answers.length === 0) return undefined;
-  const note = rest.join("\n\n").trim();
-  return note ? { answers, note } : { answers };
-}
-
 export type ActivityHandler = (activity: DelegationActivity) => void;
 
 export type AgyAcpSessionOptions = {
@@ -241,19 +191,12 @@ export function formatStopReason(reason: string): string {
   }
 }
 
-function shortenLocationPath(filePath: string, cwd: string): string {
-  const rel = relative(cwd, filePath);
-  if (rel && !rel.startsWith("..") && !rel.startsWith("/")) return rel;
-  return filePath;
-}
-
 function extractInputSummary(
   rawInput: unknown,
   cwd: string,
 ): string | undefined {
   if (typeof rawInput === "string") {
-    const trimmed = sanitizeExcerpt(rawInput, 140);
-    return trimmed || undefined;
+    return sanitizeExcerpt(rawInput, 140) || undefined;
   }
   if (!rawInput || typeof rawInput !== "object" || Array.isArray(rawInput)) {
     return undefined;
@@ -267,7 +210,7 @@ function extractInputSummary(
   for (const key of ["path", "file_path", "filePath", "target", "url"]) {
     if (typeof record[key] === "string" && record[key].trim()) {
       const value = record[key];
-      const formatted = key === "url" ? value : shortenLocationPath(value, cwd);
+      const formatted = key === "url" ? value : shortenPath(value, cwd);
       return sanitizeExcerpt(formatted, 140);
     }
   }
@@ -304,7 +247,7 @@ export function formatPermissionDetails(
       )
       .slice(0, 3)
       .map((loc) => {
-        const shortened = shortenLocationPath(loc.path, cwd);
+        const shortened = shortenPath(loc.path, cwd);
         return typeof loc.line === "number"
           ? `${shortened}:${loc.line}`
           : shortened;
@@ -329,14 +272,17 @@ export function formatPermissionDetails(
   };
 }
 
-export class AgyAcpError extends Error {
-  readonly cancelled: boolean;
-
+export class AgyAcpError extends AgentError {
   constructor(message: string, options?: { cancelled?: boolean }) {
-    super(message);
+    super(message, options);
     this.name = "AgyAcpError";
-    this.cancelled = options?.cancelled ?? false;
   }
+}
+
+function cancelledError(): AgyAcpError {
+  return new AgyAcpError("Antigravity delegation was cancelled.", {
+    cancelled: true,
+  });
 }
 
 function errorMessage(error: unknown): string {
@@ -344,14 +290,16 @@ function errorMessage(error: unknown): string {
 }
 
 function safeError(message: string): AgyAcpError {
-  if (/ENOENT|spawn/i.test(message))
+  if (/ENOENT|spawn/i.test(message)) {
     return new AgyAcpError(
       "Antigravity CLI (agy) was not found on PATH. Install it from https://antigravity.google/docs/install?tab=cli and run 'agy acp --login'.",
     );
-  if (isAuthMessage(message))
+  }
+  if (isAuthMessage(message)) {
     return new AgyAcpError(
       "Antigravity sign-in required. Run 'agy acp --login' in your terminal, then retry.",
     );
+  }
   return new AgyAcpError(`Antigravity ACP failed: ${sanitizeExcerpt(message)}`);
 }
 
@@ -389,6 +337,7 @@ export class AgyAcpSession {
   private child: ChildProcessWithoutNullStreams | undefined;
   private lines: Interface | undefined;
   private exitPromise: Promise<void> | undefined;
+  private connectPromise: Promise<void> | undefined;
   private closed = false;
   private nextId = 1;
   private readonly pending = new Map<number, PendingRequest>();
@@ -462,12 +411,27 @@ export class AgyAcpSession {
     signal?: AbortSignal,
   ): Promise<void> {
     if (this.isActive()) return;
-    if (signal?.aborted) {
-      throw new AgyAcpError("Antigravity delegation was cancelled.", {
-        cancelled: true,
-      });
+    if (signal?.aborted) throw cancelledError();
+    if (this.connectPromise) {
+      await this.connectPromise;
+      return;
     }
 
+    const connecting = this.connect(onActivity, signal);
+    this.connectPromise = connecting;
+    try {
+      await connecting;
+    } finally {
+      if (this.connectPromise === connecting) {
+        this.connectPromise = undefined;
+      }
+    }
+  }
+
+  private async connect(
+    onActivity?: ActivityHandler,
+    signal?: AbortSignal,
+  ): Promise<void> {
     // Reset any dead process state before starting fresh.
     if (this.child || this.closed) {
       await this.close();
@@ -490,7 +454,7 @@ export class AgyAcpSession {
         {
           protocolVersion: 1,
           clientCapabilities: {},
-          clientInfo: { name: "pi-antigravity", version: "0.1.0" },
+          clientInfo: { name: "pi-antigravity", version: CLIENT_VERSION },
         },
         this.startupTimeoutMs,
       );
@@ -525,11 +489,7 @@ export class AgyAcpSession {
       this.syncModelMetadata(result);
     } catch (error) {
       await this.close();
-      if (signal?.aborted) {
-        throw new AgyAcpError("Antigravity delegation was cancelled.", {
-          cancelled: true,
-        });
-      }
+      if (signal?.aborted) throw cancelledError();
       if (error instanceof AgyAcpError) throw error;
       throw safeError(errorMessage(error));
     } finally {
@@ -586,11 +546,7 @@ export class AgyAcpSession {
     if (this.turnActive) {
       throw new AgyAcpError("An Antigravity delegation is already running.");
     }
-    if (options.signal?.aborted) {
-      throw new AgyAcpError("Antigravity delegation was cancelled.", {
-        cancelled: true,
-      });
-    }
+    if (options.signal?.aborted) throw cancelledError();
 
     const startedAt = Date.now();
     this.turnActive = true;
@@ -606,6 +562,12 @@ export class AgyAcpSession {
     this.permissionDepth = 0;
 
     let cancelGraceTimer: NodeJS.Timeout | undefined;
+    const clearCancelTimer = () => {
+      if (cancelGraceTimer !== undefined) {
+        clearTimeout(cancelGraceTimer);
+        cancelGraceTimer = undefined;
+      }
+    };
     const onAbort = () => {
       this.emit("cancelling", "Cancelling");
       if (this.sessionId) {
@@ -637,10 +599,7 @@ export class AgyAcpSession {
         this.turnTimeoutMs,
         true,
       );
-      if (cancelGraceTimer !== undefined) {
-        clearTimeout(cancelGraceTimer);
-        cancelGraceTimer = undefined;
-      }
+      clearCancelTimer();
       if (response.error) throw this.remoteError(response.error);
 
       const stopReason = String(
@@ -650,9 +609,7 @@ export class AgyAcpSession {
       this.finishThought();
 
       if (options.signal?.aborted || stopReason === "cancelled") {
-        throw new AgyAcpError("Antigravity delegation was cancelled.", {
-          cancelled: true,
-        });
+        throw cancelledError();
       }
 
       this.emit("finished", formatStopReason(stopReason));
@@ -672,20 +629,13 @@ export class AgyAcpSession {
         questions: [...this.questions.values()].flat(),
       };
     } catch (error) {
-      if (cancelGraceTimer !== undefined) {
-        clearTimeout(cancelGraceTimer);
-        cancelGraceTimer = undefined;
-      }
-      if (options.signal?.aborted) {
-        throw new AgyAcpError("Antigravity delegation was cancelled.", {
-          cancelled: true,
-        });
-      }
+      clearCancelTimer();
+      if (options.signal?.aborted) throw cancelledError();
       if (error instanceof AgyAcpError) throw error;
       throw safeError(errorMessage(error));
     } finally {
       options.signal?.removeEventListener("abort", onAbort);
-      if (cancelGraceTimer !== undefined) clearTimeout(cancelGraceTimer);
+      clearCancelTimer();
       this.turnActive = false;
       this.currentPermissionHandler = undefined;
       this.currentActivityHandler = undefined;
@@ -696,14 +646,13 @@ export class AgyAcpSession {
   async close(): Promise<void> {
     if (this.closed && !this.child) return;
     this.closed = true;
-    for (const waiter of this.pending.values()) {
-      if (waiter.timer !== undefined) clearTimeout(waiter.timer);
-      waiter.reject(new AgyAcpError("Antigravity ACP closed."));
-    }
-    this.pending.clear();
+    this.connectPromise = undefined;
+    this.failAll(new AgyAcpError("Antigravity ACP closed."));
 
     const child = this.child;
     const exitPromise = this.exitPromise;
+    const activeSessionId = this.sessionId;
+    const wasTurnActive = this.turnActive;
     this.child = undefined;
     this.exitPromise = undefined;
     this.sessionId = undefined;
@@ -713,22 +662,22 @@ export class AgyAcpSession {
 
     if (!child || child.exitCode !== null) return;
 
-    if (this.turnActive && this.sessionId) {
+    if (wasTurnActive && activeSessionId) {
       try {
         child.stdin.write(
-          `${JSON.stringify({ jsonrpc: "2.0", method: "session/cancel", params: { sessionId: this.sessionId } })}\n`,
+          `${JSON.stringify({ jsonrpc: "2.0", method: "session/cancel", params: { sessionId: activeSessionId } })}\n`,
         );
       } catch {
         /* cleanup continues */
       }
     }
 
-    this.killChild(child, "SIGTERM");
-    await this.waitForExit(exitPromise, TERM_GRACE_MS);
+    killChildGroup(child, "SIGTERM");
+    await waitForExit(exitPromise, TERM_GRACE_MS);
 
     if (child.exitCode === null) {
-      this.killChild(child, "SIGKILL");
-      await this.waitForExit(exitPromise, KILL_GRACE_MS);
+      killChildGroup(child, "SIGKILL");
+      await waitForExit(exitPromise, KILL_GRACE_MS);
     }
   }
 
@@ -753,6 +702,8 @@ export class AgyAcpSession {
       child.once("error", () => resolve());
     });
 
+    // Guard against EPIPE if the child exits while a write is in flight.
+    child.stdin.on("error", () => {});
     // Drain stderr so child never blocks on a full pipe buffer.
     child.stderr.resume();
 
@@ -848,88 +799,93 @@ export class AgyAcpSession {
     }
 
     if (message.method === "session/update") {
-      const params = message.params as
+      this.handleSessionUpdate(message.params);
+    }
+  }
+
+  private handleSessionUpdate(rawParams: unknown): void {
+    const update = (
+      rawParams as
         | {
             update?: {
               sessionUpdate?: string;
               content?: { type?: string; text?: string };
+              toolCallId?: string;
+              title?: string;
+              name?: string;
+              kind?: string;
+              status?: string;
+              args?: { questions?: unknown };
+              rawInput?: { questions?: unknown };
             };
           }
-        | undefined;
-      const update = params?.update;
-      if (
-        update?.sessionUpdate === "agent_message_chunk" &&
-        update.content?.type === "text"
-      ) {
-        this.finishThought();
-        const chunk = update.content.text ?? "";
-        if (this.output.length + chunk.length > MAX_OUTPUT_CHARS) {
-          this.output += chunk.slice(0, MAX_OUTPUT_CHARS - this.output.length);
-          this.outputTruncated = true;
-        } else {
-          this.output += chunk;
-        }
-        this.emit("message", "Responding");
-      } else if (update?.sessionUpdate === "agent_thought_chunk") {
-        this.thoughtStartedAt ??= Date.now();
-        this.emit("thinking", "Thinking");
-      } else if (
-        update?.sessionUpdate === "tool_call" ||
-        update?.sessionUpdate === "tool_call_update"
-      ) {
-        this.finishThought();
-        const tool = update as {
-          toolCallId?: string;
-          title?: string;
-          name?: string;
-          kind?: string;
-          status?: string;
-          args?: { questions?: unknown };
-          rawInput?: { questions?: unknown };
-        };
-        const isQuestion = tool.name === "ask_question";
-        if (
-          isQuestion &&
-          tool.toolCallId &&
-          !this.answeredQuestionCalls.has(tool.toolCallId)
-        ) {
-          const parsed = parseAskQuestions(
-            tool.toolCallId,
-            tool.args?.questions ?? tool.rawInput?.questions,
-          );
-          if (parsed.length > 0) this.questions.set(tool.toolCallId, parsed);
-        }
-        const label = isQuestion
-          ? "Asking questions"
-          : sanitizeExcerpt(
-              tool.title ?? tool.name ?? tool.kind ?? "agent tool",
-              88,
-            );
-        if (tool.toolCallId && !this.toolLabels.has(tool.toolCallId)) {
-          this.toolLabels.set(tool.toolCallId, label);
-        }
-        const resolvedLabel = tool.toolCallId
-          ? (this.toolLabels.get(tool.toolCallId) ?? label)
-          : label;
-        const status = tool.status ?? "pending";
-        const verb =
-          status === "completed"
-            ? "Completed"
-            : status === "failed"
-              ? "Failed"
-              : status === "in_progress"
-                ? "Running"
-                : "Queued";
-        if (
-          (status === "completed" || status === "failed") &&
-          tool.toolCallId &&
-          !this.finalizedTools.has(tool.toolCallId)
-        ) {
-          this.finalizedTools.add(tool.toolCallId);
-          this.activities.push(`● ${verb} (${resolvedLabel})`);
-        }
-        this.emit("tool", `${verb}: ${resolvedLabel}`);
+        | undefined
+    )?.update;
+    if (!update) return;
+
+    if (
+      update.sessionUpdate === "agent_message_chunk" &&
+      update.content?.type === "text"
+    ) {
+      this.finishThought();
+      const chunk = update.content.text ?? "";
+      if (this.output.length + chunk.length > MAX_OUTPUT_CHARS) {
+        this.output += chunk.slice(0, MAX_OUTPUT_CHARS - this.output.length);
+        this.outputTruncated = true;
+      } else {
+        this.output += chunk;
       }
+      this.emit("message", "Responding");
+    } else if (update.sessionUpdate === "agent_thought_chunk") {
+      this.thoughtStartedAt ??= Date.now();
+      this.emit("thinking", "Thinking");
+    } else if (
+      update.sessionUpdate === "tool_call" ||
+      update.sessionUpdate === "tool_call_update"
+    ) {
+      this.finishThought();
+      const isQuestion = update.name === "ask_question";
+      if (
+        isQuestion &&
+        update.toolCallId &&
+        !this.answeredQuestionCalls.has(update.toolCallId)
+      ) {
+        const parsed = parseAskQuestions(
+          update.toolCallId,
+          update.args?.questions ?? update.rawInput?.questions,
+        );
+        if (parsed.length > 0) this.questions.set(update.toolCallId, parsed);
+      }
+      const label = isQuestion
+        ? "Asking questions"
+        : sanitizeExcerpt(
+            update.title ?? update.name ?? update.kind ?? "agent tool",
+            88,
+          );
+      if (update.toolCallId && !this.toolLabels.has(update.toolCallId)) {
+        this.toolLabels.set(update.toolCallId, label);
+      }
+      const resolvedLabel = update.toolCallId
+        ? (this.toolLabels.get(update.toolCallId) ?? label)
+        : label;
+      const status = update.status ?? "pending";
+      const verb =
+        status === "completed"
+          ? "Completed"
+          : status === "failed"
+            ? "Failed"
+            : status === "in_progress"
+              ? "Running"
+              : "Queued";
+      if (
+        (status === "completed" || status === "failed") &&
+        update.toolCallId &&
+        !this.finalizedTools.has(update.toolCallId)
+      ) {
+        this.finalizedTools.add(update.toolCallId);
+        this.activities.push(`● ${verb} (${resolvedLabel})`);
+      }
+      this.emit("tool", `${verb}: ${resolvedLabel}`);
     }
   }
 
@@ -1045,7 +1001,11 @@ export class AgyAcpSession {
 
   private write(message: JsonRpcMessage): void {
     if (!this.child || this.closed) return;
-    this.child.stdin.write(`${JSON.stringify(message)}\n`);
+    try {
+      this.child.stdin.write(`${JSON.stringify(message)}\n`);
+    } catch {
+      /* child close/error handler rejects pending requests */
+    }
   }
 
   private remoteError(error: unknown): AgyAcpError {
@@ -1073,37 +1033,5 @@ export class AgyAcpSession {
       waiter.reject(error);
     }
     this.pending.clear();
-  }
-
-  private killChild(
-    child: ChildProcessWithoutNullStreams,
-    signal: NodeJS.Signals,
-  ): void {
-    if (process.platform === "win32") {
-      child.kill();
-      return;
-    }
-    try {
-      if (child.pid === undefined) throw new Error("missing child pid");
-      process.kill(-child.pid, signal);
-    } catch {
-      child.kill(signal);
-    }
-  }
-
-  private async waitForExit(
-    exitPromise: Promise<void> | undefined,
-    timeoutMs: number,
-  ): Promise<void> {
-    if (!exitPromise) return;
-    let timer: NodeJS.Timeout | undefined;
-    await Promise.race([
-      exitPromise,
-      new Promise<void>((resolve) => {
-        timer = setTimeout(resolve, timeoutMs);
-        timer.unref();
-      }),
-    ]);
-    if (timer !== undefined) clearTimeout(timer);
   }
 }

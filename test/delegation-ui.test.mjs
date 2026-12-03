@@ -337,11 +337,10 @@ test("antigravity tool renders call header, partial progress, and collapsed 15-l
   assert.match(expanded, /Item line 30/);
 });
 
-test("bare /agy opens an action menu; Settings is a persistent SettingsList screen; RPC mode skips ctx.ui.custom", async () => {
-  const UP = "\x1b[A";
+test("bare /agy opens an action menu; Settings uses the pi-tui form panel; RPC mode skips ctx.ui.custom", async () => {
   const DOWN = "\x1b[B";
   const ENTER = "\r";
-  const ESC = "\x1b";
+  const CTRL_S = "\x13";
   const tuiSetup = setup("tui");
   try {
     await tuiSetup.command.handler("", tuiSetup.ctx);
@@ -351,45 +350,31 @@ test("bare /agy opens an action menu; Settings is a persistent SettingsList scre
     assert.ok(tuiSetup.events.some(([type]) => type === "editor"));
     assert.ok(tuiSetup.events.some(([type]) => type === "message"));
 
-    // One settings visit: toggle permissions and sharing in place, switch
-    // model through the picker, then Esc back to the action menu.
+    // One settings visit in the pi-tui form panel: switch Model -> High,
+    // Permissions -> Read-only, Share Pi conversation -> On, then submit.
     const screens = [];
     tuiSetup.selectQueue.push((o) => o === "Settings...", null);
     tuiSetup.settingsScripts.push(async (panel) => {
       screens.push(panel.render(100).join("\n"));
-      panel.handleInput(DOWN); // Permissions
-      panel.handleInput(ENTER);
-      panel.handleInput(DOWN); // Share Pi conversation
-      panel.handleInput(ENTER);
+      panel.handleInput(DOWN); // Model: highlight Gemini 4 Neon (High)
+      panel.handleInput(ENTER); // confirm & advance to Permissions
+      panel.handleInput(DOWN); // Permissions: highlight Read-only
+      panel.handleInput(ENTER); // confirm & advance to Share Pi conversation
+      panel.handleInput("y"); // Share Pi conversation: On
       screens.push(panel.render(100).join("\n"));
-      panel.handleInput(UP);
-      panel.handleInput(UP); // Model
-      panel.handleInput(ENTER);
-      screens.push(panel.render(100).join("\n"));
-      panel.handleInput(DOWN);
-      panel.handleInput(ENTER); // async setModel
-      for (let i = 0; i < 100; i += 1) {
-        const text = panel.render(100).join("\n");
-        if (/Model\s+Gemini 4 Neon \(High\)/.test(text)) break;
-        await new Promise((resolve) => setTimeout(resolve, 10));
-      }
-      screens.push(panel.render(100).join("\n"));
-      panel.handleInput(ESC); // close settings
+      panel.handleInput(CTRL_S); // submit form
     });
     await tuiSetup.command.handler("", tuiSetup.ctx);
 
-    const [initial, afterToggles, modelPicker, afterModel] = screens;
+    const [initial, updated] = screens;
     assert.match(initial, /Antigravity settings/);
-    assert.match(initial, /Model\s+Gemini 4 Neon \(Medium\)/);
-    assert.match(initial, /Permissions\s+Ask/);
-    assert.match(initial, /Share Pi conversation\s+off/);
-    assert.match(afterToggles, /Permissions\s+Read-only/);
-    assert.match(afterToggles, /Share Pi conversation\s+on/);
-    assert.match(modelPicker, /Models reported live by Antigravity/);
-    assert.match(modelPicker, /Gemini 4 Neon \(High\)/);
-    assert.match(afterModel, /Model\s+Gemini 4 Neon \(High\)/);
+    assert.match(initial, /Gemini 4 Neon \(Medium\)/);
+    assert.match(initial, /Gemini 4 Neon \(High\)/);
+    assert.match(initial, /Permissions/);
+    assert.match(initial, /Share Pi conversation/);
+    assert.match(updated, /Read-only/);
 
-    // Esc from settings returned to the action menu, whose title reflects the changes.
+    // Submitting settings returns to the action menu, whose title reflects the changes.
     const menus = tuiSetup.events.filter(([type]) => type === "select");
     assert.equal(
       menus.at(-1)[1],
