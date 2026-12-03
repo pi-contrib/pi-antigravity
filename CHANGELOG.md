@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.4.0](https://github.com/pi-contrib/pi-antigravity/compare/v0.3.0...v0.4.0) (2026-12-03)
+
+
+### Features
+
+* migrate to @pi-contrib/pi-agent and pi-tui 0.2.1 ([#7](https://github.com/pi-contrib/pi-antigravity/issues/7)) ([e4742f5](https://github.com/pi-contrib/pi-antigravity/commit/e4742f5d853bc08ef36fbe966e8ba29981543c2a))
+
 ## [0.3.0](https://github.com/pi-contrib/pi-antigravity/compare/v0.2.0...v0.3.0) (2026-11-28)
 
 
