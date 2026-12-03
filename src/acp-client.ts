@@ -55,6 +55,43 @@ export type AcpModelInfo = {
   name: string;
 };
 
+export type AcpCommandInfo = {
+  name: string;
+  description?: string;
+  hasInput: boolean;
+  inputHint?: string;
+};
+
+/** Parse ACP `availableCommands` payloads from `session/new` or `available_commands_update`. */
+export function parseAcpCommands(payload: unknown): AcpCommandInfo[] {
+  if (!Array.isArray(payload)) return [];
+  const commands: AcpCommandInfo[] = [];
+  for (const entry of payload) {
+    if (!entry || typeof entry !== "object") continue;
+    const record = entry as Record<string, unknown>;
+    if (typeof record.name !== "string") continue;
+    const name = record.name.trim().replace(/^\/+/, "");
+    if (!name) continue;
+    const description =
+      typeof record.description === "string"
+        ? sanitizeExcerpt(record.description, 160) || undefined
+        : undefined;
+    const rawInput = record.input;
+    const hasInput = rawInput !== undefined && rawInput !== null;
+    const inputHint =
+      rawInput &&
+      typeof rawInput === "object" &&
+      typeof (rawInput as Record<string, unknown>).hint === "string"
+        ? sanitizeExcerpt(
+            (rawInput as Record<string, unknown>).hint as string,
+            80,
+          ) || undefined
+        : undefined;
+    commands.push({ name, description, hasInput, inputHint });
+  }
+  return commands;
+}
+
 export type PermissionLocation = {
   path?: string;
   line?: number;
@@ -315,6 +352,7 @@ type PendingRequest = {
 
 type SessionNewResult = {
   sessionId?: string;
+  availableCommands?: unknown;
   configOptions?: Array<{
     id: string;
     currentValue?: string;
@@ -347,6 +385,7 @@ export class AgyAcpSession {
   private modelName: string | undefined;
   private hasModelConfig = false;
   private availableModels: AcpModelInfo[] = [];
+  private availableCommands: AcpCommandInfo[] = [];
 
   // Active turn state
   private turnActive = false;
@@ -404,6 +443,10 @@ export class AgyAcpSession {
 
   getAvailableModels(): AcpModelInfo[] {
     return [...this.availableModels];
+  }
+
+  getAvailableCommands(): AcpCommandInfo[] {
+    return [...this.availableCommands];
   }
 
   async ensureConnected(
@@ -487,6 +530,9 @@ export class AgyAcpSession {
 
       this.sessionId = result.sessionId;
       this.syncModelMetadata(result);
+      if (Array.isArray(result.availableCommands)) {
+        this.availableCommands = parseAcpCommands(result.availableCommands);
+      }
     } catch (error) {
       await this.close();
       if (signal?.aborted) throw cancelledError();
@@ -656,6 +702,7 @@ export class AgyAcpSession {
     this.child = undefined;
     this.exitPromise = undefined;
     this.sessionId = undefined;
+    this.availableCommands = [];
     this.answeredQuestionCalls.clear();
     this.lines?.close();
     this.lines = undefined;
@@ -809,6 +856,7 @@ export class AgyAcpSession {
         | {
             update?: {
               sessionUpdate?: string;
+              availableCommands?: unknown;
               content?: { type?: string; text?: string };
               toolCallId?: string;
               title?: string;
@@ -822,6 +870,11 @@ export class AgyAcpSession {
         | undefined
     )?.update;
     if (!update) return;
+
+    if (update.sessionUpdate === "available_commands_update") {
+      this.availableCommands = parseAcpCommands(update.availableCommands);
+      return;
+    }
 
     if (
       update.sessionUpdate === "agent_message_chunk" &&

@@ -345,7 +345,11 @@ test("bare /agy opens an action menu; Settings uses the pi-tui form panel; RPC m
   try {
     await tuiSetup.command.handler("", tuiSetup.ctx);
     const selectEvent = tuiSetup.events.find(([type]) => type === "select");
-    assert.deepEqual(selectEvent[2], ["Delegate task...", "Settings..."]);
+    assert.deepEqual(selectEvent[2], [
+      "Delegate task...",
+      "Commands...",
+      "Settings...",
+    ]);
     assert.equal(selectEvent[1], "Antigravity · idle");
     assert.ok(tuiSetup.events.some(([type]) => type === "editor"));
     assert.ok(tuiSetup.events.some(([type]) => type === "message"));

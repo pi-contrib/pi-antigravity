@@ -6,6 +6,7 @@ import {
   AskPanel,
   buildContextContent,
   buildContextPreamble,
+  CommandPickerPanel,
   collectAgentQuestions,
   formatQuestionAnswers,
   formatTaskLines,
@@ -19,6 +20,7 @@ import {
   AgyAcpSession,
   CLIENT_VERSION,
   formatPermissionDetails,
+  parseAcpCommands,
   parseAskQuestions,
   redactSecrets,
   supportsSystemPromptAppend,
@@ -1062,4 +1064,168 @@ test("getToolTimerText clears its interval when partial renders stop", () => {
   assert.equal(doneLabel, "Took 1.5s");
   assert.equal(state.interval, undefined);
   assert.equal(invalidations, 0);
+});
+
+test("AgyAcpSession ingests ACP availableCommands, replaces on available_commands_update, and wires /agy Commands...", async () => {
+  assert.deepEqual(parseAcpCommands("invalid"), []);
+  assert.deepEqual(
+    parseAcpCommands([
+      { name: "/plan", description: "Plan it", input: { hint: "<goal>" } },
+      { name: "compact", description: "Compact" },
+      { name: "  " },
+    ]),
+    [
+      {
+        name: "plan",
+        description: "Plan it",
+        hasInput: true,
+        inputHint: "<goal>",
+      },
+      {
+        name: "compact",
+        description: "Compact",
+        hasInput: false,
+        inputHint: undefined,
+      },
+    ],
+  );
+
+  const session = new AgyAcpSession(process.cwd(), mockSessionOptions);
+  try {
+    await session.ensureConnected();
+    assert.deepEqual(
+      session.getAvailableCommands().map((c) => c.name),
+      ["plan", "grill-me", "compact", "exit"],
+    );
+
+    await session.runTurn("[update-commands] refresh", {
+      onPermission: async () => ({ outcome: "cancelled" }),
+    });
+    assert.deepEqual(session.getAvailableCommands(), [
+      {
+        name: "boost",
+        description: "Deep multi-angle reasoning",
+        hasInput: true,
+        inputHint: "<challenge>",
+      },
+    ]);
+
+    await session.runTurn("[clear-commands] clear", {
+      onPermission: async () => ({ outcome: "cancelled" }),
+    });
+    assert.deepEqual(session.getAvailableCommands(), []);
+  } finally {
+    await session.close();
+  }
+  assert.deepEqual(session.getAvailableCommands(), []);
+
+  // End-to-end /agy Commands..., tab-completion, and slash-safe context ordering
+  const handlers = new Map();
+  const sentMessages = [];
+  let registeredCommand;
+  createAgyExtension(mockSessionOptions)({
+    on(event, handler) {
+      handlers.set(event, handler);
+      return () => {};
+    },
+    registerMessageRenderer() {},
+    registerTool() {},
+    registerCommand(_name, options) {
+      registeredCommand = options;
+    },
+    sendMessage(message, options) {
+      sentMessages.push({ message, options });
+    },
+  });
+
+  // Cold start: completions never spawn agy
+  assert.equal(registeredCommand.getArgumentCompletions("/"), null);
+
+  const theme = {
+    fg: (_c, t) => t,
+    bg: (_c, t) => t,
+    bold: (t) => t,
+    italic: (t) => t,
+    underline: (t) => t,
+    strikethrough: (t) => t,
+  };
+  const keybindings = {
+    matches: (data, id) =>
+      (data === ESC && id === "tui.select.cancel") ||
+      (data === ENTER && id === "tui.select.confirm") ||
+      (data === DOWN && id === "tui.select.down"),
+  };
+  let selectCount = 0;
+  const editorTitles = [];
+  const ctx = {
+    cwd: process.cwd(),
+    mode: "tui",
+    hasUI: true,
+    signal: undefined,
+    ui: {
+      theme,
+      notify() {},
+      async select(_title, options) {
+        selectCount += 1;
+        if (selectCount === 1) {
+          assert.deepEqual(options, [
+            "Delegate task...",
+            "Commands...",
+            "Settings...",
+          ]);
+          return "Commands...";
+        }
+        return undefined;
+      },
+      async input() {
+        return undefined;
+      },
+      async editor(title) {
+        editorTitles.push(title);
+        return "Add OAuth2 PKCE";
+      },
+      custom(factory) {
+        return new Promise((resolve) => {
+          let component;
+          component = factory(
+            { requestRender() {} },
+            theme,
+            keybindings,
+            (v) => {
+              component?.dispose?.();
+              resolve(v);
+            },
+          );
+          if (component instanceof CommandPickerPanel) {
+            queueMicrotask(() => {
+              // Pick first command (/plan, which has inputHint "<goal>")
+              component.handleInput(ENTER);
+            });
+          }
+        });
+      },
+    },
+  };
+
+  try {
+    await registeredCommand.handler("", ctx);
+    assert.deepEqual(editorTitles, ["Antigravity /plan — <goal>:"]);
+    assert.equal(sentMessages.length, 1);
+    assert.match(
+      sentMessages[0].message.details.responseText,
+      /: \/plan Add OAuth2 PKCE$/,
+    );
+
+    // Warm completions list discovered commands minus denylisted /exit
+    const completions = registeredCommand.getArgumentCompletions("/");
+    assert.deepEqual(
+      completions?.map((c) => c.value),
+      ["/plan ", "/grill-me ", "/compact"],
+    );
+  } finally {
+    await handlers.get("session_shutdown")?.(
+      { type: "session_shutdown", reason: "quit" },
+      ctx,
+    );
+  }
 });

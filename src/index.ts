@@ -108,6 +108,16 @@ export function createAgyExtension(sessionOptions: AgyAcpSessionOptions = {}) {
     createInitialState: () => ({ readOnly: false, shareContext: false }),
     createSession: (cwd) => new AgyAcpSession(cwd, sessionOptions),
     formatStatus: formatStopReason,
+    commands: {
+      getDiscoveredCommands(session) {
+        return session.getAvailableCommands().map((cmd) => ({
+          name: cmd.name,
+          description: cmd.description,
+          argumentHint: cmd.inputHint,
+          input: cmd.hasInput ? "required" : "none",
+        }));
+      },
+    },
     getInitialPanelMeta: (session, state) => ({
       startingText: "Starting ACP session",
       model: session.getModelName(),

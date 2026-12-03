@@ -14,6 +14,27 @@ const availableModels = [
   { modelId: "gemini-4-neon-high", name: "Gemini 4 Neon (High)" },
 ];
 
+const initialAvailableCommands = [
+  {
+    name: "/plan",
+    description: "Create an implementation plan",
+    input: { hint: "<goal>" },
+  },
+  {
+    name: "grill-me",
+    description: "Interactive design interview",
+    input: { hint: "<topic>" },
+  },
+  {
+    name: "compact",
+    description: "Compact the current conversation",
+  },
+  {
+    name: "exit",
+    description: "Exit Antigravity CLI",
+  },
+];
+
 const sessionId = `mock-session-${process.pid}`;
 
 function send(message) {
@@ -148,6 +169,38 @@ async function handlePrompt(id, params) {
     }
   }
 
+  if (text.includes("[update-commands]")) {
+    send({
+      jsonrpc: "2.0",
+      method: "session/update",
+      params: {
+        sessionId,
+        update: {
+          sessionUpdate: "available_commands_update",
+          availableCommands: [
+            {
+              name: "boost",
+              description: "Deep multi-angle reasoning",
+              input: { hint: "<challenge>" },
+            },
+          ],
+        },
+      },
+    });
+  } else if (text.includes("[clear-commands]")) {
+    send({
+      jsonrpc: "2.0",
+      method: "session/update",
+      params: {
+        sessionId,
+        update: {
+          sessionUpdate: "available_commands_update",
+          availableCommands: [],
+        },
+      },
+    });
+  }
+
   let permissionSummary = "";
   if (text.includes("[need-permission]")) {
     const decision = await requestPermission({
@@ -259,6 +312,7 @@ rl.on("line", (line) => {
           currentModelId: currentModel,
           availableModels,
         },
+        availableCommands: initialAvailableCommands,
         configOptions: modelConfigOptions(),
       },
     });
