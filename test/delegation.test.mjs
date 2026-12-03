@@ -1,36 +1,43 @@
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
-import { QuestionPanel } from "@pi-contrib/pi-tui";
+import {
+  AskPanel,
+  buildContextContent,
+  buildContextPreamble,
+  collectAgentQuestions,
+  formatQuestionAnswers,
+  formatTaskLines,
+  getToolTimerText,
+  truncateForLlm,
+  withContext,
+} from "@pi-contrib/pi-agent";
 import {
   AGY_QUESTION_INSTRUCTIONS,
   AgyAcpError,
   AgyAcpSession,
+  CLIENT_VERSION,
   formatPermissionDetails,
-  formatQuestionAnswers,
   parseAskQuestions,
-  parseQuestionAnswers,
   redactSecrets,
   supportsSystemPromptAppend,
 } from "../src/acp-client.ts";
 import {
   AGY_FINISHED_NOTE,
-  buildContextContent,
+  AGY_SKIP_ANSWER,
   buildPermissionChoices,
-  buildPiContextPreamble,
   CUSTOM_MESSAGE_TYPE,
-  collectQuestionAnswers,
   createAgyExtension,
-  formatTaskLines,
   QUESTIONS_DISMISSED_NOTE,
-  truncateForLlm,
-  withPiContext,
 } from "../src/index.ts";
 
 const ENTER = "\r";
 const ESC = "\x1b";
 const SPACE = " ";
+const TAB = "\t";
 const DOWN = "\x1b[B";
+const CTRL_S = "\x13";
 
 const mockAcpPath = fileURLToPath(new URL("./mock-acp.mjs", import.meta.url));
 const mockSessionOptions = {
@@ -40,6 +47,13 @@ const mockSessionOptions = {
   turnTimeoutMs: 5_000,
   cancelGraceMs: 1_000,
 };
+
+test("CLIENT_VERSION stays in sync with package.json", () => {
+  const pkg = JSON.parse(
+    readFileSync(new URL("../package.json", import.meta.url), "utf8"),
+  );
+  assert.equal(CLIENT_VERSION, pkg.version);
+});
 
 test("buildPermissionChoices disambiguates duplicate option labels", () => {
   const choices = buildPermissionChoices([
@@ -83,11 +97,18 @@ test("truncateForLlm and buildContextContent cap large responses safely", () => 
   assert.ok(Buffer.byteLength(truncated, "utf8") < 60_000);
   assert.match(truncated, /Output truncated/);
 
-  const ctx = buildContextContent(
-    "Review repo",
-    { text: "Looks good", model: "Gemini 4 Neon", stopReason: "end_turn" },
-    true,
-  );
+  const ctx = buildContextContent({
+    tagName: "antigravity_delegation",
+    agentName: "Antigravity",
+    task: "Review repo",
+    result: {
+      text: "Looks good",
+      model: "Gemini 4 Neon",
+      status: "end_turn",
+      readOnly: true,
+    },
+    useStopReasonAttr: true,
+  });
   assert.match(
     ctx,
     /<antigravity_delegation model="Gemini 4 Neon" stopReason="end_turn" readOnly="true">/,
@@ -99,6 +120,10 @@ test("truncateForLlm and buildContextContent cap large responses safely", () => 
 test("AgyAcpSession reuses warm session, switches models, streams previews, and handles graceful cancel", async () => {
   const session = new AgyAcpSession(process.cwd(), mockSessionOptions);
   try {
+    // Concurrent ensureConnected calls coalesce onto one ACP process.
+    await Promise.all([session.ensureConnected(), session.ensureConnected()]);
+    assert.equal(session.isActive(), true);
+
     const activities = [];
     const first = await session.runTurn("Hello world", {
       onPermission: async () => ({ outcome: "cancelled" }),
@@ -174,7 +199,7 @@ test("AgyAcpSession pauses turn timeout while waiting on permission approval", a
   }
 });
 
-test("extension /agy sends prompts verbatim, toggles read-only & model via menu, and shares session with tool", async () => {
+test("extension /agy sends prompts verbatim, updates read-only & model via pi-tui Settings form, and shares session with tool", async () => {
   const handlers = new Map();
   const sentMessages = [];
   let registeredCommand;
@@ -230,6 +255,9 @@ test("extension /agy sends prompts verbatim, toggles read-only & model via menu,
         }
         return options[0];
       },
+      async input() {
+        return undefined;
+      },
       async editor() {
         return undefined;
       },
@@ -240,14 +268,11 @@ test("extension /agy sends prompts verbatim, toggles read-only & model via menu,
             component?.dispose?.();
             resolve(value);
           });
-          if (
-            component.render(100).join("\n").includes("Antigravity settings")
-          ) {
-            const script = settingsScripts.shift() ?? (async () => {});
-            setTimeout(async () => {
-              await script(component);
-              component.handleInput("\x1b");
-            }, 0);
+          if (component instanceof AskPanel) {
+            const keys = settingsScripts.shift() ?? [ESC];
+            queueMicrotask(() => {
+              for (const key of keys) component.handleInput(key);
+            });
           }
         });
       },
@@ -272,12 +297,9 @@ test("extension /agy sends prompts verbatim, toggles read-only & model via menu,
       /Turn 1 .*permission=selected:allow_once: --literal/,
     );
 
-    // 2. Toggle Read-only via /agy Settings; subsequent run auto-denies without prompting.
+    // 2. Toggle Read-only via /agy Settings form; subsequent run auto-denies without prompting.
     queuedChoices.push((opt) => opt === "Settings...", ESC_MENU);
-    settingsScripts.push(async (panel) => {
-      panel.handleInput("\x1b[B"); // Permissions
-      panel.handleInput("\r"); // Ask -> Read-only
-    });
+    settingsScripts.push([TAB, DOWN, ENTER, CTRL_S]);
     await registeredCommand.handler("", baseCtx);
     const selectCountAfterToggle = selectCalls.length;
     await registeredCommand.handler("[need-permission] audit", baseCtx);
@@ -287,23 +309,25 @@ test("extension /agy sends prompts verbatim, toggles read-only & model via menu,
       /Turn 2 .*permission=cancelled/,
     );
 
-    // 3. Switch model via the Settings model picker.
+    // 3. Switch model via the Settings form.
     queuedChoices.push((opt) => opt === "Settings...", ESC_MENU);
-    settingsScripts.push(async (panel) => {
-      panel.handleInput("\r"); // open Model picker
-      panel.handleInput("\x1b[B");
-      panel.handleInput("\r"); // gemini-4-neon-high
-      for (let i = 0; i < 100; i += 1) {
-        if (/Model\s+Gemini 4 Neon \(High\)/.test(panel.render(100).join("\n")))
-          break;
-        await new Promise((resolve) => setTimeout(resolve, 10));
-      }
-    });
+    settingsScripts.push([DOWN, ENTER, CTRL_S]);
     await registeredCommand.handler("", baseCtx);
     const menuTitle = selectCalls.at(-1).title;
     assert.match(menuTitle, /Gemini 4 Neon \(High\) · Read-only/);
 
-    // 4. Reset session via bare /agy menu; next tool call starts at Turn 1.
+    // 4. External ctx.signal aborts an active TUI /agy turn.
+    const externalAbort = new AbortController();
+    setTimeout(() => externalAbort.abort(), 50);
+    await registeredCommand.handler("[slow] cancelled externally", {
+      ...baseCtx,
+      signal: externalAbort.signal,
+    });
+    assert.ok(
+      notifications.some((n) => n.msg.includes("delegation cancelled")),
+    );
+
+    // 5. Reset session via bare /agy menu; next tool call starts at Turn 1.
     queuedChoices.push((opt) => opt === "Reset session", ESC_MENU);
     await registeredCommand.handler("", baseCtx);
 
@@ -397,7 +421,10 @@ test("buildPiContextPreamble renders a bounded, redacted transcript and skips ea
     { role: "compactionSummary", summary: "We set up the repo.", timestamp: 8 },
   ];
 
-  const full = buildPiContextPreamble(messages);
+  const full = buildContextPreamble(messages, {
+    excludeToolName: "agy",
+    excludeCustomType: CUSTOM_MESSAGE_TYPE,
+  });
   assert.ok(full);
   assert.match(full.text, /^<pi_conversation>\n/);
   assert.match(full.text, /<\/pi_conversation>$/);
@@ -422,7 +449,11 @@ test("buildPiContextPreamble renders a bounded, redacted transcript and skips ea
   assert.equal(full.latestTimestamp, 8);
 
   // Newest messages win within the budget; older ones are counted as omitted.
-  const bounded = buildPiContextPreamble(messages, { maxChars: 300 });
+  const bounded = buildContextPreamble(messages, {
+    maxChars: 300,
+    excludeToolName: "agy",
+    excludeCustomType: CUSTOM_MESSAGE_TYPE,
+  });
   assert.ok(bounded);
   assert.ok(bounded.messageCount < full.messageCount);
   assert.ok(bounded.omittedCount > 0);
@@ -431,18 +462,26 @@ test("buildPiContextPreamble renders a bounded, redacted transcript and skips ea
   assert.doesNotMatch(bounded.text, /Old message/);
 
   // Incremental windows only include messages newer than what was shared.
-  const delta = buildPiContextPreamble(messages, { sinceTimestamp: 7 });
+  const delta = buildContextPreamble(messages, {
+    sinceTimestamp: 7,
+    excludeToolName: "agy",
+    excludeCustomType: CUSTOM_MESSAGE_TYPE,
+  });
   assert.ok(delta);
   assert.equal(delta.messageCount, 1);
   assert.match(delta.text, /continues the Pi context shared with you earlier/);
   assert.equal(
-    buildPiContextPreamble(messages, { sinceTimestamp: 8 }),
+    buildContextPreamble(messages, {
+      sinceTimestamp: 8,
+      excludeToolName: "agy",
+      excludeCustomType: CUSTOM_MESSAGE_TYPE,
+    }),
     undefined,
   );
 
-  assert.equal(withPiContext("task", undefined), "task");
+  assert.equal(withContext("task", undefined), "task");
   assert.match(
-    withPiContext("do it", full),
+    withContext("do it", full),
     /<\/pi_conversation>\n\nTask:\ndo it$/,
   );
 });
@@ -494,6 +533,9 @@ test("the sticky Share Pi conversation setting and the tool context flag share P
         const matcher = queuedChoices.shift();
         return matcher ? options.find((opt) => matcher(opt)) : undefined;
       },
+      async input() {
+        return undefined;
+      },
       async editor() {
         return undefined;
       },
@@ -505,17 +547,14 @@ test("the sticky Share Pi conversation setting and the tool context flag share P
             { matches: () => false },
             resolve,
           );
-          if (
-            component.render(100).join("\n").includes("Antigravity settings")
-          ) {
-            setTimeout(() => {
-              component.handleInput("\x1b[B");
-              component.handleInput("\x1b[B"); // Share Pi conversation
-              component.handleInput("\r");
-              component.handleInput("\x1b");
-            }, 0);
-          } else {
-            // Live delegation panel: resolves via done() when the turn ends.
+          if (component instanceof AskPanel) {
+            queueMicrotask(() => {
+              // Model -> Tab -> Permissions -> Tab -> Share Pi conversation -> "y" -> submit
+              component.handleInput(TAB);
+              component.handleInput(TAB);
+              component.handleInput("y");
+              component.handleInput(CTRL_S);
+            });
           }
         });
       },
@@ -550,7 +589,7 @@ test("the sticky Share Pi conversation setting and the tool context flag share P
     const third = await runTool({ task: "third task", context: true });
     assert.doesNotMatch(third.content[0].text, /pi_conversation/);
 
-    // Sticky toggle via /agy Settings applies to /agy tasks.
+    // Sticky toggle via /agy Settings form applies to /agy tasks.
     queuedChoices.push((opt) => opt === "Settings...");
     await registeredCommand.handler("", ctx);
     piMessages.push({
@@ -622,14 +661,45 @@ test("parseAskQuestions validates payloads and formatQuestionAnswers numbers the
   );
 });
 
-test("collectQuestionAnswers maps agy questions onto the shared panel's dialog fallback", async () => {
+test("collectAgentQuestions maps agy questions (including empty options and empty list) onto pi-tui 0.2.1", async () => {
+  const collectAgy = (items, ctx, signal) =>
+    collectAgentQuestions(
+      items.map((q) => ({
+        id: q.id,
+        question: q.question,
+        options: q.options.map((label) => ({ label })),
+        multiSelect: q.multiSelect,
+      })),
+      ctx,
+      {
+        agentName: "Antigravity",
+        signal,
+        skipAnswer: AGY_SKIP_ANSWER,
+        finishedNote: AGY_FINISHED_NOTE,
+      },
+    );
+
+  // Empty question array must short-circuit instead of returning an empty completed result.
+  assert.equal(
+    await collectAgy(
+      [],
+      {
+        hasUI: true,
+        mode: "rpc",
+        ui: { select: async () => undefined, input: async () => undefined },
+      },
+      undefined,
+    ),
+    undefined,
+  );
+
   const questions = parseAskQuestions("t", [
     { question: "One?", options: ["(Recommended) A", "B"] },
     { question: "Many?", options: ["X", "Y", "Z"], is_multi_select: true },
+    { question: "Notes?", options: [] },
   ]);
   const calls = [];
-  // RPC-style UI: no custom components, so the shared fallback dialogs run.
-  const rpc = (picks) => ({
+  const rpc = (picks, inputs = []) => ({
     hasUI: true,
     mode: "rpc",
     ui: {
@@ -639,35 +709,43 @@ test("collectQuestionAnswers maps agy questions onto the shared panel's dialog f
         return pick ? options.find(pick) : undefined;
       },
       async input() {
-        return undefined;
+        return inputs.shift();
       },
     },
   });
 
-  const answers = await collectQuestionAnswers(
+  const answers = await collectAgy(
     questions,
-    rpc([
-      (o) => o === "B",
-      (o) => o.endsWith("X"),
-      (o) => o.endsWith("Z"),
-      (o) => o === "Done selecting",
-    ]),
+    rpc(
+      [
+        (o) => o === "B",
+        (o) => o.endsWith("X"),
+        (o) => o.endsWith("Z"),
+        (o) => o === "Done selecting",
+        (o) => o === "Type answer...",
+      ],
+      ["Keep it simple"],
+    ),
     undefined,
   );
-  assert.deepEqual(answers, {
-    prompt:
-      "Answers to your questions:\n1. One?\n   Answer: B\n2. Many?\n   Answer: X; Z",
-    finished: false,
-  });
-  assert.match(calls[0].title, /Antigravity asks \(1\/2\): One\?/);
-  // The "(Recommended)" marker is parsed, not shown raw.
+  assert.equal(
+    answers.prompt,
+    "Answers to your questions:\n1. One?\n   Answer: B\n2. Many?\n   Answer: X; Z\n3. Notes?\n   Answer: Keep it simple",
+  );
+  assert.deepEqual(answers.answers, [
+    { question: "One?", answer: "B" },
+    { question: "Many?", answer: "X; Z" },
+    { question: "Notes?", answer: "Keep it simple" },
+  ]);
+  assert.equal(answers.finished, false);
+  assert.match(calls[0].title, /Antigravity asks \(1\/3\): One\?/);
   assert.ok(calls[0].options.includes("A (recommended)"));
-  assert.ok(calls[0].options.some((o) => o.startsWith("Other")));
+  assert.ok(calls[0].options.some((o) => o.includes("Type something")));
   assert.ok(calls[0].options.includes("Skip (let Antigravity decide)"));
   assert.ok(calls[0].options.includes("Finish questions"));
 
-  // Skip and Finish use agy's own wording; the shared panel stays agnostic.
-  const ended = await collectQuestionAnswers(
+  // Skip and Finish use agy's own wording; unreached questions default to AGY_SKIP_ANSWER.
+  const ended = await collectAgy(
     questions,
     rpc([(o) => o.startsWith("Skip"), (o) => o === "Finish questions"]),
     undefined,
@@ -675,15 +753,12 @@ test("collectQuestionAnswers maps agy questions onto the shared panel's dialog f
   assert.equal(ended.finished, true);
   assert.equal(
     ended.prompt,
-    `Answers to your questions:\n1. One?\n   Answer: No preference, use your recommendation.\n2. Many?\n   Answer: No preference, use your recommendation.\n\n${AGY_FINISHED_NOTE}`,
+    `Answers to your questions:\n1. One?\n   Answer: No preference, use your recommendation.\n2. Many?\n   Answer: No preference, use your recommendation.\n3. Notes?\n   Answer: No preference, use your recommendation.\n\n${AGY_FINISHED_NOTE}`,
   );
 
+  assert.equal(await collectAgy(questions, rpc([]), undefined), undefined);
   assert.equal(
-    await collectQuestionAnswers(questions, rpc([]), undefined),
-    undefined,
-  );
-  assert.equal(
-    await collectQuestionAnswers(
+    await collectAgy(
       questions,
       { hasUI: false, mode: "json", ui: {} },
       undefined,
@@ -748,7 +823,7 @@ test("AgyAcpSession surfaces deduped ask_question payloads", async () => {
   }
 });
 
-test("extension answers agy questions interactively for /agy and the agy tool", async () => {
+test("extension answers agy questions interactively for /agy (TUI and RPC) and the agy tool", async () => {
   const handlers = new Map();
   const sentMessages = [];
   let registeredCommand;
@@ -803,7 +878,7 @@ test("extension answers agy questions interactively for /agy and the agy tool", 
               resolve(value);
             },
           );
-          if (component instanceof QuestionPanel) {
+          if (component instanceof AskPanel) {
             panelOpens += 1;
             const keys = panelScripts.shift() ?? [ESC];
             queueMicrotask(() => {
@@ -816,21 +891,64 @@ test("extension answers agy questions interactively for /agy and the agy tool", 
   };
 
   try {
-    // /agy: answer one round in the panel, then the follow-up turn has no questions.
+    // /agy TUI: answer one round in AskPanel, then the follow-up turn has no questions.
     panelScripts.push([ENTER, DOWN, SPACE, DOWN, SPACE, ENTER]);
     await registeredCommand.handler("[ask] add login", ctx);
-    // The replayed round-1 call must not reopen the panel in round 2.
     assert.equal(panelOpens, 1);
     assert.equal(sentMessages.length, 2);
-    const followUp = sentMessages[1].message.details.responseText;
-    assert.match(followUp, /Turn 2 .*Answers to your questions:/s);
-    assert.match(followUp, /Answer: Open self-signup/);
-    assert.match(followUp, /Answer: Email \+ password; Magic link/);
+    const followUp = sentMessages[1].message.details;
+    assert.match(followUp.responseText, /Turn 2 .*Answers to your questions:/s);
+    assert.match(followUp.responseText, /Answer: Open self-signup/);
+    assert.match(
+      followUp.responseText,
+      /Answer: Email \+ password; Magic link/,
+    );
+    assert.deepEqual(followUp.questionAnswers, {
+      answers: [
+        {
+          question: "Who should be able to get an account?",
+          answer: "Open self-signup",
+        },
+        {
+          question: "Which sign-in methods?",
+          answer: "Email + password; Magic link",
+        },
+      ],
+      finished: false,
+    });
+
+    // /agy RPC: falls back to native dialogs consistently with the agy tool.
+    const rpcPicks = [
+      (o) => o === "Invite-only",
+      (o) => o.includes("OAuth"),
+      (o) => o === "Done selecting",
+    ];
+    await registeredCommand.handler("[ask] rpc login", {
+      cwd: process.cwd(),
+      mode: "rpc",
+      hasUI: true,
+      signal: undefined,
+      ui: {
+        notify() {},
+        async select(_title, options) {
+          const matcher = rpcPicks.shift();
+          return matcher ? options.find(matcher) : undefined;
+        },
+        async input() {
+          return undefined;
+        },
+      },
+    });
+    assert.equal(sentMessages.length, 4);
+    assert.match(
+      sentMessages[3].message.details.responseText,
+      /Answer: Invite-only/,
+    );
 
     // Esc in the panel stops after one turn.
     panelScripts.push([ESC]);
     await registeredCommand.handler("[ask] again", ctx);
-    assert.equal(sentMessages.length, 3);
+    assert.equal(sentMessages.length, 5);
 
     // Print mode never opens dialogs.
     const logs = [];
@@ -844,7 +962,7 @@ test("extension answers agy questions interactively for /agy and the agy tool", 
     } finally {
       console.log = originalLog;
     }
-    assert.equal(sentMessages.length, 3);
+    assert.equal(sentMessages.length, 5);
     assert.ok(logs.some((line) => line.includes("[ask] printed")));
 
     // agy tool: skip both questions; both rounds plus answers land in one result.
@@ -895,31 +1013,26 @@ test("extension answers agy questions interactively for /agy and the agy tool", 
   }
 });
 
-test("answer prompts round-trip through parseQuestionAnswers and render as a numbered list", () => {
-  const prompt = formatQuestionAnswers([
+test("formatTaskLines renders structured answers (including multi-paragraph text) cleanly", () => {
+  const answers = [
     { question: "How should users sign in?", answer: "Email + password" },
-    { question: "Anything else?", answer: "Line one\nLine two" },
-  ]);
-  // Multi-line typed answers stay indented under "Answer:" for agy.
+    { question: "Anything else?", answer: "Paragraph one\n\nParagraph two" },
+  ];
   assert.equal(
-    prompt,
-    "Answers to your questions:\n1. How should users sign in?\n   Answer: Email + password\n2. Anything else?\n   Answer: Line one\n           Line two",
+    formatQuestionAnswers(answers),
+    "Answers to your questions:\n1. How should users sign in?\n   Answer: Email + password\n2. Anything else?\n   Answer: Paragraph one\n           \n           Paragraph two",
   );
-  assert.deepEqual(parseQuestionAnswers(prompt), {
-    answers: [
-      { question: "How should users sign in?", answer: "Email + password" },
-      { question: "Anything else?", answer: "Line one\nLine two" },
-    ],
-  });
-  assert.equal(parseQuestionAnswers("Review src/auth.ts"), undefined);
 
-  assert.deepEqual(formatTaskLines(prompt, { maxLength: 110 }), [
-    "▸ Your answers",
-    "  1. How should users sign in? → Email + password",
-    "  2. Anything else? → Line one Line two",
-  ]);
   assert.deepEqual(
-    formatTaskLines(`${prompt}\n\n${AGY_FINISHED_NOTE}`, { maxItems: 1 }),
+    formatTaskLines("ignored when structured", { answers }, { maxLength: 110 }),
+    [
+      "▸ Your answers",
+      "  1. How should users sign in? → Email + password",
+      "  2. Anything else? → Paragraph one Paragraph two",
+    ],
+  );
+  assert.deepEqual(
+    formatTaskLines("ignored", { answers, finished: true }, { maxItems: 1 }),
     [
       "▸ Your answers",
       "  1. How should users sign in? → Email + password",
@@ -928,7 +1041,25 @@ test("answer prompts round-trip through parseQuestionAnswers and render as a num
     ],
   );
   assert.deepEqual(
-    formatTaskLines("Review src/auth.ts   now", { maxLength: 110 }),
+    formatTaskLines("Review src/auth.ts   now", undefined, { maxLength: 110 }),
     ["▸ Review src/auth.ts now"],
   );
+});
+
+test("getToolTimerText clears its interval when partial renders stop", () => {
+  const state = { startedAt: Date.now() };
+  let invalidations = 0;
+  const label = getToolTimerText(state, true, false, undefined, () => {
+    invalidations += 1;
+  });
+  assert.match(label ?? "", /^Elapsed /);
+  assert.ok(state.interval);
+
+  // Completing the tool clears the interval cleanly.
+  const doneLabel = getToolTimerText(state, false, false, 1500, () => {
+    invalidations += 1;
+  });
+  assert.equal(doneLabel, "Took 1.5s");
+  assert.equal(state.interval, undefined);
+  assert.equal(invalidations, 0);
 });
