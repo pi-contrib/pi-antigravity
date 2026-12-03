@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.6.0](https://github.com/pi-contrib/pi-antigravity/compare/v0.5.0...v0.6.0) (2026-12-03)
+
+
+### Features
+
+* mirror Antigravity brain artifacts into .agents/plans/ ([#10](https://github.com/pi-contrib/pi-antigravity/issues/10)) ([c0b462c](https://github.com/pi-contrib/pi-antigravity/commit/c0b462c10c587e6bf2277c15e7decd2eceb42536))
+
 ## [0.5.0](https://github.com/pi-contrib/pi-antigravity/compare/v0.4.0...v0.5.0) (2026-12-03)
 
 
