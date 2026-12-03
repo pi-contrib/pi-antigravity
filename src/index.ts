@@ -2,6 +2,7 @@ import {
   type AgentQuestion,
   createAgentExtension,
   type DelegationContext,
+  type PlanArtifactInput,
   promptPermissionSelect,
   question,
 } from "@pi-contrib/pi-agent";
@@ -149,6 +150,7 @@ export function createAgyExtension(sessionOptions: AgyAcpSessionOptions = {}) {
       session,
       state,
       prompt,
+      task,
       roundIndex,
       source,
       params,
@@ -169,6 +171,16 @@ export function createAgyExtension(sessionOptions: AgyAcpSessionOptions = {}) {
           ? (activity) => onActivity({ ...activity, readOnly })
           : undefined,
       });
+      const isPlanTask = /^\/plan(?:\s|$)/i.test(task.trimStart());
+      const planArtifacts: PlanArtifactInput[] | undefined =
+        result.artifactPaths.length > 0
+          ? result.artifactPaths.map((sourcePath) => ({
+              kind: "file" as const,
+              sourcePath,
+            }))
+          : isPlanTask && result.questions.length === 0 && result.text.trim()
+            ? [{ kind: "inline" as const, content: result.text }]
+            : undefined;
       return {
         text: result.text,
         status: result.stopReason,
@@ -178,6 +190,7 @@ export function createAgyExtension(sessionOptions: AgyAcpSessionOptions = {}) {
         durationMs: result.durationMs,
         readOnly,
         questions: toAgentQuestions(result.questions),
+        planArtifacts,
       };
     },
     settings: {

@@ -216,6 +216,28 @@ async function handlePrompt(id, params) {
     }
   }
 
+  const artifactMatch = /\[artifact:([^\]]+)\]/.exec(text);
+  if (artifactMatch?.[1]) {
+    const artifactPath = artifactMatch[1];
+    send({
+      jsonrpc: "2.0",
+      method: "session/update",
+      params: {
+        sessionId,
+        update: {
+          sessionUpdate: "tool_call",
+          toolCallId: `art-${turnCount}`,
+          title: "Write implementation_plan.md",
+          name: "write_to_file",
+          kind: "edit",
+          status: "completed",
+          locations: [{ path: artifactPath }],
+          rawInput: { TargetFile: artifactPath },
+        },
+      },
+    });
+  }
+
   send({
     jsonrpc: "2.0",
     method: "session/update",
