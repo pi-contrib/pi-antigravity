@@ -1,5 +1,13 @@
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+import {
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import {
@@ -19,7 +27,9 @@ import {
   AgyAcpError,
   AgyAcpSession,
   CLIENT_VERSION,
+  extractAntigravityArtifactPaths,
   formatPermissionDetails,
+  isAntigravityArtifactPath,
   parseAcpCommands,
   parseAskQuestions,
   redactSecrets,
@@ -1157,8 +1167,9 @@ test("AgyAcpSession ingests ACP availableCommands, replaces on available_command
   };
   let selectCount = 0;
   const editorTitles = [];
+  const tempCwd = mkdtempSync(join(tmpdir(), "pi-agy-cmd-"));
   const ctx = {
-    cwd: process.cwd(),
+    cwd: tempCwd,
     mode: "tui",
     hasUI: true,
     signal: undefined,
@@ -1227,5 +1238,105 @@ test("AgyAcpSession ingests ACP availableCommands, replaces on available_command
       { type: "session_shutdown", reason: "quit" },
       ctx,
     );
+    rmSync(tempCwd, { recursive: true, force: true });
+  }
+});
+
+test("isAntigravityArtifactPath and extractAntigravityArtifactPaths filter brain artifacts and ignore scratch/system dirs", () => {
+  const planPath =
+    "/home/u/.gemini/antigravity-cli/brain/abc-123/implementation_plan.md";
+  const scratchPath =
+    "/home/u/.gemini/antigravity-cli/brain/abc-123/scratch/notes.md";
+  const sysPath =
+    "/home/u/.gemini/antigravity-cli/brain/abc-123/.system_generated/log.md";
+
+  assert.equal(isAntigravityArtifactPath(planPath), true);
+  assert.equal(isAntigravityArtifactPath(scratchPath), false);
+  assert.equal(isAntigravityArtifactPath(sysPath), false);
+
+  const extracted = extractAntigravityArtifactPaths(
+    `See [plan](file://${planPath}#L5-L10) and ${scratchPath}`,
+  );
+  assert.deepEqual(extracted, [planPath]);
+});
+
+test("pi-antigravity mirrors brain/<id>/*.md artifacts into .agents/plans/ and rewrites response links", async () => {
+  const root = mkdtempSync(join(tmpdir(), "pi-agy-mirror-"));
+  const repo = join(root, "repo");
+  const brainDir = join(root, ".gemini", "antigravity-cli", "brain", "sess-1");
+  mkdirSync(repo, { recursive: true });
+  mkdirSync(brainDir, { recursive: true });
+
+  const extPlan = join(brainDir, "implementation_plan.md");
+  writeFileSync(extPlan, "# Agy Plan v1\n\nStep 1", "utf8");
+
+  let tool;
+  const handlers = new Map();
+  createAgyExtension(mockSessionOptions)({
+    on(event, fn) {
+      handlers.set(event, fn);
+      return () => {};
+    },
+    registerMessageRenderer() {},
+    registerTool(def) {
+      tool = def;
+    },
+    registerCommand() {},
+    sendMessage() {},
+  });
+
+  const ctx = {
+    cwd: repo,
+    hasUI: false,
+    mode: "rpc",
+    signal: undefined,
+    ui: { notify() {} },
+  };
+
+  try {
+    const res = await tool.execute(
+      "t-art-1",
+      { task: `/plan Add SSO [artifact:${extPlan}] file://${extPlan}#L1-L2` },
+      undefined,
+      undefined,
+      ctx,
+    );
+    assert.equal(res.isError, undefined);
+    assert.equal(res.details.planFiles?.length, 1);
+    const rel = res.details.planFiles[0];
+    assert.match(
+      rel,
+      /^\.agents\/plans\/\d{4}-\d{2}-\d{2}-\d{4}-agy-add-sso.*\.md$/,
+    );
+    assert.equal(
+      readFileSync(join(repo, rel), "utf8"),
+      "# Agy Plan v1\n\nStep 1",
+    );
+    assert.match(res.content[0].text, new RegExp(`Plan file: ${rel}`));
+    assert.match(
+      res.details.responseText,
+      new RegExp(`file://${join(repo, rel)}#L1-L2`),
+    );
+
+    // Revision in the same warm session overwrites the same .agents/plans/ file in place
+    writeFileSync(extPlan, "# Agy Plan v2\n\nUpdated", "utf8");
+    const res2 = await tool.execute(
+      "t-art-2",
+      { task: `Revise [artifact:${extPlan}]` },
+      undefined,
+      undefined,
+      ctx,
+    );
+    assert.deepEqual(res2.details.planFiles, [rel]);
+    assert.equal(
+      readFileSync(join(repo, rel), "utf8"),
+      "# Agy Plan v2\n\nUpdated",
+    );
+  } finally {
+    await handlers.get("session_shutdown")?.(
+      { type: "session_shutdown", reason: "quit" },
+      ctx,
+    );
+    rmSync(root, { recursive: true, force: true });
   }
 });

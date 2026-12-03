@@ -136,7 +136,53 @@ export type DelegationResult = {
   durationMs: number;
   /** Structured questions agy asked via its `ask_question` tool this turn. */
   questions: AgyQuestion[];
+  /** Out-of-repo Antigravity brain/<id>/*.md artifact paths observed or linked this turn. */
+  artifactPaths: string[];
 };
+
+export function isAntigravityArtifactPath(filePath: string): boolean {
+  const normalized = filePath.replace(/\\/g, "/").trim();
+  return (
+    /\/\.gemini\/[^/]+\/brain\/[^/]+\/[^/]+\.md$/i.test(normalized) ||
+    /\/antigravity[^/]*\/brain\/[^/]+\/[^/]+\.md$/i.test(normalized)
+  );
+}
+
+export function extractAntigravityArtifactPaths(text: string): string[] {
+  if (!text) return [];
+  const found: string[] = [];
+  const seen = new Set<string>();
+  const add = (raw: string) => {
+    const cleaned = raw.trim();
+    if (!cleaned || seen.has(cleaned) || !isAntigravityArtifactPath(cleaned)) {
+      return;
+    }
+    seen.add(cleaned);
+    found.push(cleaned);
+  };
+
+  const stripped = text.replace(
+    /file:\/\/([^\s)"'<>#]+)(?:#[^\s)"'<>]*)?/g,
+    (_full, raw: string) => {
+      if (raw) {
+        try {
+          add(decodeURIComponent(raw));
+        } catch {
+          add(raw);
+        }
+      }
+      return " ";
+    },
+  );
+
+  for (const match of stripped.matchAll(
+    /(?<![A-Za-z0-9_./~:-])(?:~|\/)[^\s)"'<>`]+?\.md(?![A-Za-z0-9_./-])/g,
+  )) {
+    if (match[0]) add(match[0]);
+  }
+
+  return found;
+}
 
 export type AgyQuestion = {
   id: string;
@@ -397,6 +443,7 @@ export class AgyAcpSession {
   private readonly toolLabels = new Map<string, string>();
   private readonly finalizedTools = new Set<string>();
   private readonly questions = new Map<string, AgyQuestion[]>();
+  private readonly artifactPaths = new Set<string>();
   /**
    * ask_question calls already returned to the caller. agy replays the previous
    * round's call (same toolCallId) when it receives the answers, so it must not
@@ -604,6 +651,7 @@ export class AgyAcpSession {
     this.toolLabels.clear();
     this.finalizedTools.clear();
     this.questions.clear();
+    this.artifactPaths.clear();
     this.thoughtStartedAt = undefined;
     this.permissionDepth = 0;
 
@@ -665,6 +713,10 @@ export class AgyAcpSession {
       const text = this.outputTruncated
         ? `${this.output.trim()}\n\n[Antigravity response truncated at ${MAX_OUTPUT_CHARS} characters]`
         : this.output.trim();
+      const mergedArtifacts = new Set<string>(this.artifactPaths);
+      for (const linked of extractAntigravityArtifactPaths(text)) {
+        mergedArtifacts.add(linked);
+      }
       return {
         text,
         stopReason,
@@ -673,6 +725,7 @@ export class AgyAcpSession {
         activities: [...this.activities],
         durationMs: Date.now() - startedAt,
         questions: [...this.questions.values()].flat(),
+        artifactPaths: [...mergedArtifacts],
       };
     } catch (error) {
       clearCancelTimer();
@@ -863,8 +916,9 @@ export class AgyAcpSession {
               name?: string;
               kind?: string;
               status?: string;
-              args?: { questions?: unknown };
-              rawInput?: { questions?: unknown };
+              locations?: Array<{ path?: string }>;
+              args?: Record<string, unknown>;
+              rawInput?: Record<string, unknown>;
             };
           }
         | undefined
@@ -909,6 +963,13 @@ export class AgyAcpSession {
         );
         if (parsed.length > 0) this.questions.set(update.toolCallId, parsed);
       }
+      const isWriteTool =
+        update.kind === "edit" ||
+        /write|edit|create/i.test(update.name ?? "") ||
+        /write|edit|create/i.test(update.title ?? "");
+      if (isWriteTool) {
+        this.collectArtifactToolPaths(update);
+      }
       const label = isQuestion
         ? "Asking questions"
         : sanitizeExcerpt(
@@ -939,6 +1000,38 @@ export class AgyAcpSession {
         this.activities.push(`● ${verb} (${resolvedLabel})`);
       }
       this.emit("tool", `${verb}: ${resolvedLabel}`);
+    }
+  }
+
+  private collectArtifactToolPaths(update: {
+    locations?: Array<{ path?: string }>;
+    args?: Record<string, unknown>;
+    rawInput?: Record<string, unknown>;
+  }): void {
+    const candidates: string[] = [];
+    for (const loc of update.locations ?? []) {
+      if (typeof loc?.path === "string") candidates.push(loc.path);
+    }
+    const pathKeys = [
+      "Path",
+      "path",
+      "file_path",
+      "filePath",
+      "targetFile",
+      "TargetFile",
+      "AbsolutePath",
+    ];
+    for (const source of [update.args, update.rawInput]) {
+      if (!source || typeof source !== "object") continue;
+      for (const key of pathKeys) {
+        const value = source[key];
+        if (typeof value === "string") candidates.push(value);
+      }
+    }
+    for (const candidate of candidates) {
+      if (isAntigravityArtifactPath(candidate)) {
+        this.artifactPaths.add(candidate.trim());
+      }
     }
   }
 
