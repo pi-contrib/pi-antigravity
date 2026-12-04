@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.7.0](https://github.com/pi-contrib/pi-antigravity/compare/v0.6.0...v0.7.0) (2026-12-04)
+
+
+### Features
+
+* adopt persistent agent settings ([154ca13](https://github.com/pi-contrib/pi-antigravity/commit/154ca13d673c531fb0be544a41f9ea7fde6df22f))
+
 ## [0.6.0](https://github.com/pi-contrib/pi-antigravity/compare/v0.5.0...v0.6.0) (2026-12-03)
 
 
