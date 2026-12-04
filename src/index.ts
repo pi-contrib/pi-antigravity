@@ -252,7 +252,7 @@ export function createAgyExtension({
       };
     },
     settings: {
-      namespace: "agy",
+      namespace: "antigravity",
       filePath: settingsPath,
       serialize: (state) => ({
         model: state.preferredModelId,
