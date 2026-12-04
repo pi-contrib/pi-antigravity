@@ -11,6 +11,7 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import {
+  AgentSettingsPanel,
   AskPanel,
   buildContextContent,
   buildContextPreamble,
@@ -47,13 +48,13 @@ import {
 const ENTER = "\r";
 const ESC = "\x1b";
 const SPACE = " ";
-const TAB = "\t";
+const UP = "\x1b[A";
 const DOWN = "\x1b[B";
-const CTRL_S = "\x13";
 
 const mockAcpPath = fileURLToPath(new URL("./mock-acp.mjs", import.meta.url));
 const mockSessionOptions = {
   command: process.execPath,
+  settingsPath: false,
   args: [mockAcpPath],
   startupTimeoutMs: 5_000,
   turnTimeoutMs: 5_000,
@@ -280,10 +281,11 @@ test("extension /agy sends prompts verbatim, updates read-only & model via pi-tu
             component?.dispose?.();
             resolve(value);
           });
-          if (component instanceof AskPanel) {
-            const keys = settingsScripts.shift() ?? [ESC];
-            queueMicrotask(() => {
-              for (const key of keys) component.handleInput(key);
+          if (component instanceof AgentSettingsPanel) {
+            const script = settingsScripts.shift() ?? [ESC];
+            queueMicrotask(async () => {
+              if (typeof script === "function") await script(component);
+              else for (const key of script) component.handleInput(key);
             });
           }
         });
@@ -309,9 +311,9 @@ test("extension /agy sends prompts verbatim, updates read-only & model via pi-tu
       /Turn 1 .*permission=selected:allow_once: --literal/,
     );
 
-    // 2. Toggle Read-only via /agy Settings form; subsequent run auto-denies without prompting.
+    // 2. Toggle Read-only via /agy Settings; subsequent run auto-denies without prompting.
     queuedChoices.push((opt) => opt === "Settings...", ESC_MENU);
-    settingsScripts.push([TAB, DOWN, ENTER, CTRL_S]);
+    settingsScripts.push([DOWN, SPACE, ESC]);
     await registeredCommand.handler("", baseCtx);
     const selectCountAfterToggle = selectCalls.length;
     await registeredCommand.handler("[need-permission] audit", baseCtx);
@@ -321,9 +323,20 @@ test("extension /agy sends prompts verbatim, updates read-only & model via pi-tu
       /Turn 2 .*permission=cancelled/,
     );
 
-    // 3. Switch model via the Settings form.
+    // 3. Switch model via the Settings submenu.
     queuedChoices.push((opt) => opt === "Settings...", ESC_MENU);
-    settingsScripts.push([DOWN, ENTER, CTRL_S]);
+    settingsScripts.push(async (panel) => {
+      for (const key of [ENTER, ..."high", ENTER]) panel.handleInput(key);
+      for (
+        let i = 0;
+        i < 200 &&
+        !/Model\s+Gemini 4 Neon \(High\)/.test(panel.render(100).join("\n"));
+        i++
+      ) {
+        await new Promise((resolve) => setTimeout(resolve, 10));
+      }
+      panel.handleInput(ESC);
+    });
     await registeredCommand.handler("", baseCtx);
     const menuTitle = selectCalls.at(-1).title;
     assert.match(menuTitle, /Gemini 4 Neon \(High\) · Read-only/);
@@ -559,13 +572,9 @@ test("the sticky Share Pi conversation setting and the tool context flag share P
             { matches: () => false },
             resolve,
           );
-          if (component instanceof AskPanel) {
+          if (component instanceof AgentSettingsPanel) {
             queueMicrotask(() => {
-              // Model -> Tab -> Permissions -> Tab -> Share Pi conversation -> "y" -> submit
-              component.handleInput(TAB);
-              component.handleInput(TAB);
-              component.handleInput("y");
-              component.handleInput(CTRL_S);
+              for (const key of [UP, SPACE, ESC]) component.handleInput(key);
             });
           }
         });
@@ -601,7 +610,7 @@ test("the sticky Share Pi conversation setting and the tool context flag share P
     const third = await runTool({ task: "third task", context: true });
     assert.doesNotMatch(third.content[0].text, /pi_conversation/);
 
-    // Sticky toggle via /agy Settings form applies to /agy tasks.
+    // The share toggle in /agy Settings applies to /agy tasks.
     queuedChoices.push((opt) => opt === "Settings...");
     await registeredCommand.handler("", ctx);
     piMessages.push({
