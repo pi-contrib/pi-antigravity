@@ -428,7 +428,7 @@ export class AgyAcpSession {
 
   private sessionId: string | undefined;
   private selectedModelId: string | undefined;
-  private modelName: string | undefined;
+  private defaultModelId: string | undefined;
   private hasModelConfig = false;
   private availableModels: AcpModelInfo[] = [];
   private availableCommands: AcpCommandInfo[] = [];
@@ -485,7 +485,18 @@ export class AgyAcpSession {
   }
 
   getModelName(): string | undefined {
-    return this.modelName ?? this.selectedModelId;
+    return this.getModelDisplayName(this.selectedModelId);
+  }
+
+  getDefaultModelId(): string | undefined {
+    return this.defaultModelId;
+  }
+
+  getModelDisplayName(modelId: string | undefined): string | undefined {
+    return (
+      this.availableModels.find((model) => model.id === modelId)?.name ??
+      modelId
+    );
   }
 
   getAvailableModels(): AcpModelInfo[] {
@@ -576,7 +587,11 @@ export class AgyAcpSession {
       }
 
       this.sessionId = result.sessionId;
+      this.selectedModelId = undefined;
+      this.availableModels = [];
+      this.hasModelConfig = false;
       this.syncModelMetadata(result);
+      this.defaultModelId = this.selectedModelId;
       if (Array.isArray(result.availableCommands)) {
         this.availableCommands = parseAcpCommands(result.availableCommands);
       }
@@ -856,11 +871,6 @@ export class AgyAcpSession {
       modelConfig?.currentValue ?? result.models?.currentModelId;
     if (currentId) {
       this.selectedModelId = currentId;
-    }
-    if (this.selectedModelId) {
-      this.modelName =
-        this.availableModels.find((m) => m.id === this.selectedModelId)?.name ??
-        this.selectedModelId;
     }
   }
 

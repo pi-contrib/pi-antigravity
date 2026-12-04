@@ -1,10 +1,10 @@
 import {
   type AgentQuestion,
+  type AgentSettingOption,
   createAgentExtension,
   type DelegationContext,
   type PlanArtifactInput,
   promptPermissionSelect,
-  question,
 } from "@pi-contrib/pi-agent";
 import {
   AgyAcpSession,
@@ -76,10 +76,41 @@ async function handlePermissionPrompt(
 
 type AgyState = {
   readOnly: boolean;
+  preferredModelId?: string;
   shareContext: boolean;
+  warnedUnavailableModel?: string;
 };
 
-export function createAgyExtension(sessionOptions: AgyAcpSessionOptions = {}) {
+const DEFAULT_MODEL = "";
+
+function defaultModelLabel(session: AgyAcpSession | undefined): string {
+  const name = session?.getModelDisplayName(session.getDefaultModelId());
+  return name ? `Default (${name})` : "Default";
+}
+
+function buildModelOptions(session: AgyAcpSession): AgentSettingOption[] {
+  return [
+    {
+      value: DEFAULT_MODEL,
+      label: defaultModelLabel(session),
+      description: "Follow the ACP server's default model",
+    },
+    ...session.getAvailableModels().map((model) => ({
+      value: model.id,
+      label: model.name,
+      description: model.name !== model.id ? model.id : undefined,
+    })),
+  ];
+}
+
+export type AgyExtensionOptions = AgyAcpSessionOptions & {
+  settingsPath?: string | false;
+};
+
+export function createAgyExtension({
+  settingsPath,
+  ...sessionOptions
+}: AgyExtensionOptions = {}) {
   return createAgentExtension<AgyAcpSession, AgyState>({
     name: "Antigravity",
     commandName: "agy",
@@ -121,17 +152,23 @@ export function createAgyExtension(sessionOptions: AgyAcpSessionOptions = {}) {
     },
     getInitialPanelMeta: (session, state) => ({
       startingText: "Starting ACP session",
-      model: session.getModelName(),
+      model:
+        session.getModelDisplayName(state.preferredModelId) ??
+        session.getModelName(),
       readOnly: state.readOnly,
     }),
     delegatePromptTitle: (state) =>
       state.readOnly
         ? "Delegate read-only task to Antigravity:"
         : "Delegate task to Antigravity:",
-    describeStatus: ({ activeSession, state }) =>
+    describeStatus: ({ activeSession, lastKnownSession, state }) =>
       [
         "Antigravity",
-        activeSession?.getModelName(),
+        (activeSession ?? lastKnownSession)?.getModelDisplayName(
+          state.preferredModelId,
+        ) ??
+          state.preferredModelId ??
+          activeSession?.getModelName(),
         state.readOnly ? "Read-only" : undefined,
         state.shareContext ? "+Pi context" : undefined,
         activeSession ? "active session" : "idle",
@@ -162,14 +199,35 @@ export function createAgyExtension(sessionOptions: AgyAcpSessionOptions = {}) {
         source === "tool"
           ? (params?.readOnly ?? state.readOnly)
           : state.readOnly;
+      const handleActivity: typeof onActivity = onActivity
+        ? (activity) => onActivity({ ...activity, readOnly })
+        : undefined;
+      let model =
+        roundIndex === 0
+          ? (params?.model ?? state.preferredModelId)
+          : undefined;
+      if (roundIndex === 0 && params?.model === undefined && model) {
+        await session.ensureConnected(handleActivity, signal);
+        const models = session.getAvailableModels();
+        if (models.length && !models.some((choice) => choice.id === model)) {
+          if (state.warnedUnavailableModel !== model) {
+            ctx.ui.notify(
+              `Saved Antigravity model "${model}" is unavailable; using default.`,
+              "warning",
+            );
+            state.warnedUnavailableModel = model;
+          }
+          const defaultId = session.getDefaultModelId();
+          // On a warm session a previous tool override may have changed the model.
+          model = session.getModelId() !== defaultId ? defaultId : undefined;
+        }
+      }
       const result = await session.runTurn(prompt, {
-        model: roundIndex === 0 ? params?.model : undefined,
+        model,
         signal,
         onPermission: (request) =>
           handlePermissionPrompt(request, ctx, signal, readOnly),
-        onActivity: onActivity
-          ? (activity) => onActivity({ ...activity, readOnly })
-          : undefined,
+        onActivity: handleActivity,
       });
       const isPlanTask = /^\/plan(?:\s|$)/i.test(task.trimStart());
       const planArtifacts: PlanArtifactInput[] | undefined =
@@ -194,68 +252,103 @@ export function createAgyExtension(sessionOptions: AgyAcpSessionOptions = {}) {
       };
     },
     settings: {
-      title: "Antigravity settings",
-      description: "Sticky for this Pi session · defaults for the agy tool",
-      blockedMessage: "Configuring Antigravity settings",
-      buildFields(session, state) {
-        const models = session.getAvailableModels();
-        const hasModels = models.length > 0;
-        return {
-          model: question.select({
-            prompt: "Model",
+      fileName: "agy",
+      filePath: settingsPath,
+      serialize: (state) => ({
+        model: state.preferredModelId,
+        permissions: state.readOnly ? "readOnly" : "ask",
+        shareContext: state.shareContext,
+      }),
+      hydrate(state, data) {
+        if (typeof data.model === "string" && data.model.trim())
+          state.preferredModelId = data.model;
+        if (data.permissions === "ask" || data.permissions === "readOnly")
+          state.readOnly = data.permissions === "readOnly";
+        if (typeof data.shareContext === "boolean")
+          state.shareContext = data.shareContext;
+      },
+      getItems({ state, activeSession, lastKnownSession }) {
+        const known = activeSession ?? lastKnownSession;
+        return [
+          {
+            kind: "select",
+            id: "model",
+            label: "Model",
             description:
-              "Model for this Antigravity session, as reported live by agy over ACP.",
-            options: hasModels
-              ? models.map((model) => ({
-                  value: model.id,
-                  label: model.name,
-                  description: model.name !== model.id ? model.id : undefined,
-                }))
-              : [{ value: "", label: "Default" }],
-            default: session.getModelId() ?? models[0]?.id ?? "",
-            when: () => hasModels,
-          }),
-          permissions: question.select({
-            prompt: "Permissions",
+              "Model for Antigravity turns, as reported live by agy over ACP.",
+            searchable: true,
+            currentValue: state.preferredModelId
+              ? (known?.getModelDisplayName(state.preferredModelId) ??
+                state.preferredModelId)
+              : defaultModelLabel(known),
+            currentOptionValue: state.preferredModelId ?? DEFAULT_MODEL,
+            getCachedOptions: () =>
+              known?.getAvailableModels().length
+                ? buildModelOptions(known)
+                : undefined,
+            loadOptions: async ({ ensureSession }) =>
+              buildModelOptions(await ensureSession()),
+            async onSelect(
+              value,
+              { state, activeSession, lastKnownSession, signal, notifyError },
+            ) {
+              const defaultId = (
+                activeSession ?? lastKnownSession
+              )?.getDefaultModelId();
+              const preferred =
+                value === DEFAULT_MODEL || value === defaultId
+                  ? undefined
+                  : value;
+              state.preferredModelId = preferred;
+              const target = preferred ?? defaultId;
+              if (
+                activeSession &&
+                target &&
+                target !== activeSession.getModelId()
+              ) {
+                try {
+                  await activeSession.setModel(target, signal);
+                } catch (error) {
+                  notifyError(
+                    error instanceof Error
+                      ? error.message
+                      : "Failed to switch Antigravity model.",
+                  );
+                }
+              }
+            },
+          },
+          {
+            kind: "cycle",
+            id: "permissions",
+            label: "Permissions",
             description:
-              "Ask shows permission prompts in Pi; Read-only auto-denies edits and commands.",
+              "Ask shows permission prompts; Read-only auto-denies edits and commands.",
             options: [
               { value: "ask", label: "Ask" },
               { value: "readOnly", label: "Read-only" },
             ],
-            default: state.readOnly ? "readOnly" : "ask",
-          }),
-          shareContext: question.confirm({
-            prompt: "Share Pi conversation",
+            currentValue: state.readOnly ? "Read-only" : "Ask",
+            onSelect(value, { state }) {
+              state.readOnly = value === "readOnly";
+            },
+          },
+          {
+            kind: "cycle",
+            id: "shareContext",
+            label: "Share Pi conversation",
             description:
-              "Prepend the recent Pi conversation (bounded, redacted) to /agy tasks. The agy tool can override this per call.",
-            yesLabel: "On",
-            noLabel: "Off",
-            default: state.shareContext,
-          }),
-        };
-      },
-      async applyValues({ values, session, state, signal, notifyError }) {
-        state.readOnly = values.permissions === "readOnly";
-        state.shareContext = Boolean(values.shareContext);
-        const models = session.getAvailableModels();
-        const selectedModel =
-          typeof values.model === "string" ? values.model : undefined;
-        if (
-          models.length > 0 &&
-          selectedModel &&
-          selectedModel !== session.getModelId()
-        ) {
-          try {
-            await session.setModel(selectedModel, signal);
-          } catch (error) {
-            notifyError(
-              error instanceof Error
-                ? error.message
-                : "Failed to switch Antigravity model.",
-            );
-          }
-        }
+              "Prepend recent Pi messages (bounded and redacted) to tasks. The agy tool can override this per call.",
+            options: [
+              { value: "off", label: "Off" },
+              { value: "on", label: "On" },
+            ],
+            currentValue: state.shareContext ? "On" : "Off",
+            onSelect(value, { state }) {
+              state.shareContext = value === "on";
+            },
+          },
+        ];
       },
     },
   });

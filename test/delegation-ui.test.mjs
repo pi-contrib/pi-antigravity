@@ -1,5 +1,9 @@
 import assert from "node:assert/strict";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { test } from "node:test";
+import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { AgyAcpError, AgyAcpSession } from "../src/acp-client.ts";
 import { CUSTOM_MESSAGE_TYPE, createAgyExtension } from "../src/index.ts";
@@ -7,6 +11,7 @@ import { CUSTOM_MESSAGE_TYPE, createAgyExtension } from "../src/index.ts";
 const mockAcpPath = fileURLToPath(new URL("./mock-acp.mjs", import.meta.url));
 const mockSessionOptions = {
   command: process.execPath,
+  settingsPath: false,
   args: [mockAcpPath],
   startupTimeoutMs: 5_000,
   turnTimeoutMs: 5_000,
@@ -89,7 +94,7 @@ function setup(mode = "tui", options = mockSessionOptions) {
       },
       custom(factory) {
         events.push(["custom:open"]);
-        return new Promise((resolve) => {
+        return new Promise((resolve, reject) => {
           let component;
           let resolved = false;
           const done = (value) => {
@@ -105,10 +110,12 @@ function setup(mode = "tui", options = mockSessionOptions) {
             component.render(100).join("\n").includes("Antigravity settings")
           ) {
             const script = settingsScripts.shift() ?? ["\x1b"];
-            setTimeout(async () => {
-              if (typeof script === "function") await script(component);
-              else for (const key of script) component.handleInput(key);
-            }, 0);
+            Promise.resolve()
+              .then(async () => {
+                if (typeof script === "function") await script(component);
+                else for (const key of script) component.handleInput(key);
+              })
+              .catch(reject);
           }
         });
       },
@@ -337,54 +344,103 @@ test("antigravity tool renders call header, partial progress, and collapsed 15-l
   assert.match(expanded, /Item line 30/);
 });
 
-test("bare /agy opens an action menu; Settings uses the pi-tui form panel; RPC mode skips ctx.ui.custom", async () => {
-  const DOWN = "\x1b[B";
-  const ENTER = "\r";
-  const CTRL_S = "\x13";
-  const tuiSetup = setup("tui");
-  try {
-    await tuiSetup.command.handler("", tuiSetup.ctx);
-    const selectEvent = tuiSetup.events.find(([type]) => type === "select");
-    assert.deepEqual(selectEvent[2], [
-      "Delegate task...",
-      "Commands...",
-      "Settings...",
-    ]);
-    assert.equal(selectEvent[1], "Antigravity · idle");
-    assert.ok(tuiSetup.events.some(([type]) => type === "editor"));
-    assert.ok(tuiSetup.events.some(([type]) => type === "message"));
+test("Antigravity falls back from a stale saved model and warns once", async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "pi-agy-settings-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const settingsPath = join(dir, "agy.json");
+  writeFileSync(settingsPath, JSON.stringify({ model: "gone" }));
+  const s = setup("rpc", { ...mockSessionOptions, settingsPath });
+  t.after(() => s.lifecycle.get("session_shutdown")());
+  const run = (model) =>
+    s.tool.execute(
+      "turn",
+      { task: "test fallback", model },
+      undefined,
+      undefined,
+      s.ctx,
+    );
+  assert.equal(
+    (await run("gemini-4-neon-high")).details.model,
+    "Gemini 4 Neon (High)",
+  );
+  assert.equal((await run()).details.model, "Gemini 4 Neon (Medium)");
+  assert.equal((await run()).details.model, "Gemini 4 Neon (Medium)");
+  assert.deepEqual(
+    s.events.filter(
+      ([type, , level]) => type === "notify" && level === "warning",
+    ),
+    [
+      [
+        "notify",
+        'Saved Antigravity model "gone" is unavailable; using default.',
+        "warning",
+      ],
+    ],
+  );
+});
 
-    // One settings visit in the pi-tui form panel: switch Model -> High,
-    // Permissions -> Read-only, Share Pi conversation -> On, then submit.
-    const screens = [];
+test("Antigravity settings discover models only on demand and apply the selection across reset and restart", async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "pi-agy-settings-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const settingsPath = join(dir, "agy.json");
+  const options = { ...mockSessionOptions, settingsPath };
+  const tuiSetup = setup("tui", options);
+  const connect = t.mock.method(AgyAcpSession.prototype, "ensureConnected");
+  const changeModel = t.mock.method(AgyAcpSession.prototype, "setModel");
+  const open = async (script) => {
     tuiSetup.selectQueue.push((o) => o === "Settings...", null);
-    tuiSetup.settingsScripts.push(async (panel) => {
-      screens.push(panel.render(100).join("\n"));
-      panel.handleInput(DOWN); // Model: highlight Gemini 4 Neon (High)
-      panel.handleInput(ENTER); // confirm & advance to Permissions
-      panel.handleInput(DOWN); // Permissions: highlight Read-only
-      panel.handleInput(ENTER); // confirm & advance to Share Pi conversation
-      panel.handleInput("y"); // Share Pi conversation: On
-      screens.push(panel.render(100).join("\n"));
-      panel.handleInput(CTRL_S); // submit form
-    });
+    tuiSetup.settingsScripts.push(script);
     await tuiSetup.command.handler("", tuiSetup.ctx);
-
-    const [initial, updated] = screens;
-    assert.match(initial, /Antigravity settings/);
-    assert.match(initial, /Gemini 4 Neon \(Medium\)/);
-    assert.match(initial, /Gemini 4 Neon \(High\)/);
-    assert.match(initial, /Permissions/);
-    assert.match(initial, /Share Pi conversation/);
-    assert.match(updated, /Read-only/);
-
-    // Submitting settings returns to the action menu, whose title reflects the changes.
-    const menus = tuiSetup.events.filter(([type]) => type === "select");
+    return tuiSetup.events.filter(([type]) => type === "select").at(-1)[1];
+  };
+  try {
     assert.equal(
-      menus.at(-1)[1],
+      await open(["\x1b[A", " ", "\x1b[A", " ", "\x1b"]),
+      "Antigravity · Read-only · +Pi context · idle",
+    );
+    assert.equal(connect.mock.callCount(), 0);
+    assert.equal(
+      await open(async (panel) => {
+        const screen = () => panel.render(100).join("\n");
+        panel.handleInput("\r");
+        assert.match(screen(), /Connecting to Antigravity/);
+        for (
+          let i = 0;
+          i < 200 && !screen().includes("Gemini 4 Neon (High)");
+          i++
+        )
+          await delay(10);
+        assert.match(screen(), /Default \(Gemini 4 Neon \(Medium\)\)/);
+        for (const key of "high") panel.handleInput(key);
+        panel.handleInput("\r");
+        for (
+          let i = 0;
+          i < 200 && !/Model\s+Gemini 4 Neon \(High\)/.test(screen());
+          i++
+        )
+          await delay(10);
+        assert.match(screen(), /Model\s+Gemini 4 Neon \(High\)/);
+        panel.handleInput("\x1b");
+      }),
       "Antigravity · Gemini 4 Neon (High) · Read-only · +Pi context · active session",
     );
-    assert.ok(menus.at(-1)[2].includes("Reset session"));
+    assert.equal(changeModel.mock.callCount(), 1);
+    assert.deepEqual(JSON.parse(readFileSync(settingsPath, "utf8")), {
+      model: "gemini-4-neon-high",
+      permissions: "readOnly",
+      shareContext: true,
+    });
+    tuiSetup.selectQueue.push((o) => o === "Reset session", null);
+    await tuiSetup.command.handler("", tuiSetup.ctx);
+    assert.match(
+      tuiSetup.events.filter(([type]) => type === "select").at(-1)[1],
+      /Gemini 4 Neon \(High\).*idle$/,
+    );
+    await tuiSetup.command.handler("After reset", tuiSetup.ctx);
+    assert.equal(
+      tuiSetup.events.find(([type]) => type === "message")[1].details.model,
+      "Gemini 4 Neon (High)",
+    );
   } finally {
     await tuiSetup.lifecycle.get("session_shutdown")?.(
       { type: "session_shutdown", reason: "quit" },
@@ -392,9 +448,13 @@ test("bare /agy opens an action menu; Settings uses the pi-tui form panel; RPC m
     );
   }
 
-  const rpcSetup = setup("rpc");
+  const rpcSetup = setup("rpc", options);
   try {
     await rpcSetup.command.handler("RPC task", rpcSetup.ctx);
+    assert.equal(
+      rpcSetup.events.find(([type]) => type === "message")[1].details.model,
+      "Gemini 4 Neon (High)",
+    );
     assert.equal(
       rpcSetup.events.some(([type]) => type === "custom:open"),
       false,
@@ -402,6 +462,24 @@ test("bare /agy opens an action menu; Settings uses the pi-tui form panel; RPC m
     assert.equal(
       rpcSetup.events.filter(([type]) => type === "message").length,
       1,
+    );
+    rpcSetup.selectQueue.push(
+      (o) => o === "Settings...",
+      (o) => o.startsWith("Model:"),
+      (o) => o.startsWith("Default (Gemini 4 Neon (Medium))"),
+      null,
+      null,
+    );
+    await rpcSetup.command.handler("", rpcSetup.ctx);
+    assert.deepEqual(JSON.parse(readFileSync(settingsPath, "utf8")), {
+      permissions: "readOnly",
+      shareContext: true,
+    });
+    await rpcSetup.command.handler("After choosing default", rpcSetup.ctx);
+    assert.equal(
+      rpcSetup.events.filter(([type]) => type === "message").at(-1)[1].details
+        .model,
+      "Gemini 4 Neon (Medium)",
     );
   } finally {
     await rpcSetup.lifecycle.get("session_shutdown")?.(
