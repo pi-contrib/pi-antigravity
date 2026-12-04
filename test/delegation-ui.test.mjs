@@ -348,7 +348,7 @@ test("Antigravity falls back from a stale saved model and warns once", async (t)
   const dir = mkdtempSync(join(tmpdir(), "pi-agy-settings-"));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const settingsPath = join(dir, "agy.json");
-  writeFileSync(settingsPath, JSON.stringify({ model: "gone" }));
+  writeFileSync(settingsPath, JSON.stringify({ agy: { model: "gone" } }));
   const s = setup("rpc", { ...mockSessionOptions, settingsPath });
   t.after(() => s.lifecycle.get("session_shutdown")());
   const run = (model) =>
@@ -426,9 +426,11 @@ test("Antigravity settings discover models only on demand and apply the selectio
     );
     assert.equal(changeModel.mock.callCount(), 1);
     assert.deepEqual(JSON.parse(readFileSync(settingsPath, "utf8")), {
-      model: "gemini-4-neon-high",
-      permissions: "readOnly",
-      shareContext: true,
+      agy: {
+        model: "gemini-4-neon-high",
+        permissions: "readOnly",
+        shareContext: true,
+      },
     });
     tuiSetup.selectQueue.push((o) => o === "Reset session", null);
     await tuiSetup.command.handler("", tuiSetup.ctx);
@@ -472,8 +474,10 @@ test("Antigravity settings discover models only on demand and apply the selectio
     );
     await rpcSetup.command.handler("", rpcSetup.ctx);
     assert.deepEqual(JSON.parse(readFileSync(settingsPath, "utf8")), {
-      permissions: "readOnly",
-      shareContext: true,
+      agy: {
+        permissions: "readOnly",
+        shareContext: true,
+      },
     });
     await rpcSetup.command.handler("After choosing default", rpcSetup.ctx);
     assert.equal(

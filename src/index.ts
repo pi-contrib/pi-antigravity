@@ -252,7 +252,7 @@ export function createAgyExtension({
       };
     },
     settings: {
-      fileName: "agy",
+      namespace: "agy",
       filePath: settingsPath,
       serialize: (state) => ({
         model: state.preferredModelId,
